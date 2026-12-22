@@ -1,0 +1,677 @@
+export enum Material {
+  Air = 0,
+  Bedrock = 1,
+  Clay = 2,
+  Sand = 3,
+  Loam = 4,
+  Litter = 5,
+}
+
+export const MATERIAL_LABELS: Record<Material, string> = {
+  [Material.Air]: 'Air',
+  [Material.Bedrock]: 'Basalt Bedrock',
+  [Material.Clay]: 'Mineral Clay',
+  [Material.Sand]: 'Alluvial Sand',
+  [Material.Loam]: 'Organic Loam',
+  [Material.Litter]: 'Leaf Litter',
+};
+
+export type ViewLayer = 'natural' | 'moisture' | 'nutrients' | 'mycelium' | 'strata' | 'ph';
+
+export type BrushTool =
+  | 'inspect'
+  | 'rain'
+  | 'sediment'
+  | 'litter'
+  | 'plant'
+  | 'spore'
+  | 'worm'
+  | 'fauna'
+  | 'water'
+  | 'excavate';
+
+export type PlantSpecies =
+  | 'oak'
+  | 'birch'
+  | 'pine'
+  | 'willow'
+  | 'aspen'
+  | 'shrub'
+  | 'bush'
+  | 'grass'
+  | 'fern'
+  | 'wildflower'
+  | 'vine'
+  | 'agave'
+  | 'reed'
+  | 'anubias'
+  | 'lily'
+  | 'moss';
+
+export type GrowthStage =
+  | 'Seed'
+  | 'Seedling'
+  | 'Sapling'
+  | 'Vegetative'
+  | 'Mature'
+  | 'Budding'
+  | 'Flowering'
+  | 'Fruiting'
+  | 'Senescent';
+
+export type HyphaPhase = 'Germ' | 'Branching' | 'Mycorrhizal' | 'Rhizomorph' | 'Fruiting';
+
+export type FloraCategory = 'Trees' | 'Understory' | 'Aquatic' | 'Ground';
+
+export interface SpeciesInfo {
+  id: PlantSpecies;
+  label: string;
+  category: FloraCategory;
+  clonal?: boolean;
+}
+
+export const SPECIES_CATALOG: SpeciesInfo[] = [
+  { id: 'oak', label: 'Oak', category: 'Trees' },
+  { id: 'birch', label: 'Birch', category: 'Trees' },
+  { id: 'pine', label: 'Pine', category: 'Trees' },
+  { id: 'willow', label: 'Willow', category: 'Trees' },
+  { id: 'aspen', label: 'Aspen', category: 'Trees', clonal: true },
+  { id: 'shrub', label: 'Shrub', category: 'Understory' },
+  { id: 'bush', label: 'Berry Bush', category: 'Understory' },
+  { id: 'fern', label: 'Fern', category: 'Understory' },
+  { id: 'wildflower', label: 'Wildflower', category: 'Understory' },
+  { id: 'vine', label: 'Vine', category: 'Understory' },
+  { id: 'agave', label: 'Agave', category: 'Understory', clonal: true },
+  { id: 'reed', label: 'Reed', category: 'Aquatic', clonal: true },
+  { id: 'anubias', label: 'Anubias', category: 'Aquatic', clonal: true },
+  { id: 'lily', label: 'Water Lily', category: 'Aquatic', clonal: true },
+  { id: 'grass', label: 'Grass', category: 'Ground', clonal: true },
+  { id: 'moss', label: 'Moss', category: 'Ground', clonal: true },
+];
+
+export type Season = 'Spring' | 'Summer' | 'Autumn' | 'Winter';
+
+export type PresetId = 'basin' | 'terrace' | 'barren' | 'oldgrowth' | 'empty';
+
+export type MushroomVariant = 'bonnet' | 'chanterelle' | 'amanita' | 'morel' | 'coral' | 'bracket';
+
+export interface SimParams {
+  // Playback (not counted in 30 sliders)
+  timeScale: number;
+
+  // Atmosphere & Weather (6)
+  rainfall: number;         // 0..100
+  raindropSize: number;     // 0..100
+  cloudCover: number;       // 0..100
+  wind: number;             // -100..100
+  temperature: number;      // 0..100 (maps 2°C .. 36°C)
+  evaporation: number;      // 0..100
+
+  // Geology & Hydrology (6)
+  sedimentFlux: number;     // 0..100
+  erosionStrength: number;  // 0..100
+  infiltrationRate: number; // 0..100
+  drainageRate: number;     // 0..100
+  compactionRate: number;   // 0..100
+  angleOfRepose: number;    // 0..100 (gentle slope .. steep cliff)
+
+  // Chemistry & Substrate (6)
+  humusDecay: number;       // 0..100
+  mineralWeathering: number;// 0..100
+  nutrientLeaching: number; // 0..100
+  targetPh: number;         // 40..85 (maps pH 4.0 .. 8.5)
+  oxygenation: number;      // 0..100
+  rootStabilization: number;// 0..100
+
+  // Mycology & Fauna (6)
+  myceliumActivity: number; // 0..100
+  anastomosisRate: number;  // 0..100
+  decompositionRate: number;// 0..100
+  fruitingRate: number;     // 0..100
+  wormActivity: number;     // 0..100
+  pollinatorDensity: number;// 0..100
+
+  // Botany & Growth (6)
+  sunlight: number;         // 0..100
+  growthRate: number;       // 0..100
+  branchingBias: number;    // 0..100
+  phototropism: number;     // 0..100
+  seedDispersal: number;    // 0..100
+  litterShedding: number;   // 0..100
+}
+
+export const DEFAULT_PARAMS: SimParams = {
+  timeScale: 1,
+
+  // Atmosphere & Weather
+  rainfall: 44,
+  raindropSize: 48,
+  cloudCover: 46,
+  wind: 14,
+  temperature: 54,
+  evaporation: 42,
+
+  // Geology & Hydrology
+  sedimentFlux: 28,
+  erosionStrength: 45,
+  infiltrationRate: 58,
+  drainageRate: 35,
+  compactionRate: 40,
+  angleOfRepose: 55,
+
+  // Chemistry & Substrate
+  humusDecay: 56,
+  mineralWeathering: 44,
+  nutrientLeaching: 36,
+  targetPh: 64,
+  oxygenation: 62,
+  rootStabilization: 70,
+
+  // Mycology & Fauna
+  myceliumActivity: 74,
+  anastomosisRate: 58,
+  decompositionRate: 68,
+  fruitingRate: 62,
+  wormActivity: 65,
+  pollinatorDensity: 55,
+
+  // Botany & Growth
+  sunlight: 66,
+  growthRate: 62,
+  branchingBias: 58,
+  phototropism: 60,
+  seedDispersal: 52,
+  litterShedding: 48,
+};
+
+export interface RainDrop {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  alpha: number;
+  water: number;
+}
+
+export interface SplashParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  kind: 'water' | 'sediment' | 'litter' | 'petal';
+  color: string;
+  material?: Material;
+  organic?: number;
+  mineral?: number;
+}
+
+export interface SporeParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  kind: 'fungal' | 'seed';
+  species?: PlantSpecies;
+}
+
+export interface HyphaNode {
+  id: number;
+  x: number;
+  y: number;
+  parentId: number | null;
+  depth: number;
+  thickness: number;
+  age: number;
+  energy: number;
+  isTip: boolean;
+  angle: number;
+  colonyId: number;
+  phase: HyphaPhase;
+  dockedPlantId: number | null;
+  anastomosisTargetId: number | null;
+}
+
+export interface HyphaPulse {
+  fromNodeId: number;
+  toNodeId: number;
+  t: number;
+  speed: number;
+  kind: 'nutrient' | 'carbon';
+}
+
+export interface Mushroom {
+  id: number;
+  x: number;
+  y: number;
+  colonyId: number;
+  age: number;
+  maturity: number;
+  targetHeight: number;
+  capRadius: number;
+  lean: number;
+  hueShift: number;
+  variant: MushroomVariant;
+  sporesReleased: number;
+  attachedTreeId?: number;
+  attachedSide?: number;
+}
+
+export interface PlantNode {
+  id: number;
+  x: number;
+  y: number;
+  parentId: number | null;
+  depth: number;
+  angle: number;
+  length: number;
+  targetLength: number;
+  thickness: number;
+  age: number;
+  isTip: boolean;
+  isLeader: boolean;
+  kind:
+    | 'stem'
+    | 'branch'
+    | 'twig'
+    | 'weeping'
+    | 'whorl'
+    | 'frond'
+    | 'flowerStem'
+    | 'mossStalk'
+    | 'vineSeg'
+    | 'grassBlade'
+    | 'petiole'
+    | 'anubiasLeaf';
+  hasLeaf: boolean;
+  leafSide: number;
+  leafSize: number;
+  leafGrowth: number;
+  leafAngle: number;
+  leafPhase: number;
+  hasFlower: boolean;
+  flowerGrowth: number;
+  flowerHue: number;
+  flowerPetals: number;
+  hasBerry?: boolean;
+  senescence: number;
+  seedDropped: boolean;
+  depthFactor: number;
+}
+
+export interface RootNode {
+  id: number;
+  x: number;
+  y: number;
+  parentId: number | null;
+  depth: number;
+  angle: number;
+  thickness: number;
+  isTip: boolean;
+  age: number;
+  mycorrhizal: boolean;
+}
+
+export interface Plant {
+  id: number;
+  species: PlantSpecies;
+  stage: GrowthStage;
+  baseX: number;
+  baseY: number;
+  scale: number;        // individual height/vigor multiplier (0.72 .. 1.38)
+  age: number;
+  health: number;
+  energy: number;
+  waterBuffer: number;
+  nutrientBuffer: number;
+  mycorrhizalLinks: number;
+  maturity: number;
+  maxNodes: number;
+  foliageHue: number;
+  flowerHue: number;
+  swayOffset: number;
+  litterTimer: number;
+  cloneTimer: number;
+  colonyId?: number;
+  motherId?: number;
+  motherX?: number;
+  motherY?: number;
+  climbTreeId?: number; // for vines latching onto nearby trunks!
+  nodes: PlantNode[];
+  roots: RootNode[];
+  nextNodeId: number;
+  nextRootId: number;
+}
+
+export type WormSpecies = 'nightcrawler' | 'red_wiggler' | 'pot_worm';
+
+export type WormStage = 'Juvenile' | 'Adult' | 'Clitellate' | 'Mating';
+
+export interface Earthworm {
+  id: number;
+  species: WormSpecies;
+  stage: WormStage;
+  segments: Array<{ x: number; y: number }>;
+  segSpacing: number;
+  thickness: number;
+  angle: number;
+  speed: number;
+  energy: number;
+  age: number;
+  reproTimer: number;
+  mateId: number | null;
+  phase: number;
+  targetSurface: boolean;
+}
+
+export interface WormCocoon {
+  id: number;
+  x: number;
+  y: number;
+  species: WormSpecies;
+  incubation: number;
+  duration: number;
+}
+
+export interface Flatworm {
+  id: number;
+  segments: Array<{ x: number; y: number }>;
+  angle: number;
+  speed: number;
+  energy: number;
+  phase: number;
+  huntTargetId: number | null;
+  hue: number;
+}
+
+export interface Springtail {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  phase: number;
+  size: number;
+}
+
+export interface Snail {
+  id: number;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  shellHue: number;
+  shellBands: boolean;
+  phase: number;
+  energy: number;
+  retracted: number;
+}
+
+export interface Slug {
+  id: number;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  hue: number;
+  size: number;
+  phase: number;
+  energy: number;
+}
+
+export type ArthropodKind =
+  | 'cockroach'
+  | 'woodlouse'
+  | 'termite'
+  | 'millipede'
+  | 'centipede'
+  | 'ground_beetle'
+  | 'spider';
+
+export interface Arthropod {
+  id: number;
+  kind: ArthropodKind;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  energy: number;
+  phase: number;
+  size: number;
+  rolled: number;       // > 0 when woodlouse/millipede curls defensively
+  role?: 'worker' | 'soldier'; // for termites
+  underground?: boolean;
+  targetX?: number;
+  targetY?: number;
+  huntCooldown: number;
+  hue: number;
+}
+
+export type MammalKind = 'mole' | 'wombat' | 'quoll';
+
+export interface Mammal {
+  id: number;
+  kind: MammalKind;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  energy: number;
+  age: number;
+  state: 'forage' | 'dig' | 'rest' | 'hunt' | 'flee';
+  burrowX: number;
+  burrowY: number;
+  stateTimer: number;
+  scatTimer: number;
+  phase: number;
+  angle: number;
+}
+
+export interface WombatScat {
+  id: number;
+  x: number;
+  y: number;
+  age: number;
+}
+
+export interface Frog {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  dir: number;
+  energy: number;
+  hopTimer: number;
+  tongueTimer: number;
+  tongueX: number;
+  tongueY: number;
+  phase: number;
+  inWater: boolean;
+}
+
+export interface Robin {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  dir: number;
+  state: 'hop' | 'fly' | 'peck' | 'perch';
+  stateTimer: number;
+  targetX: number;
+  targetY: number;
+  energy: number;
+  wingPhase: number;
+  hue: number;
+}
+
+export type FaunaCategory = 'Soil' | 'Bugs' | 'Mammals' | 'Predators';
+
+export type FaunaBrushId =
+  | 'nightcrawler'
+  | 'red_wiggler'
+  | 'pot_worm'
+  | 'flatworm'
+  | 'slug'
+  | 'snail'
+  | 'cockroach'
+  | 'woodlouse'
+  | 'termite'
+  | 'millipede'
+  | 'centipede'
+  | 'ground_beetle'
+  | 'spider'
+  | 'mole'
+  | 'wombat'
+  | 'frog'
+  | 'robin'
+  | 'quoll';
+
+export interface FaunaInfo {
+  id: FaunaBrushId;
+  label: string;
+  category: FaunaCategory;
+  note: string;
+}
+
+export const FAUNA_CATALOG: FaunaInfo[] = [
+  { id: 'nightcrawler', label: 'Nightcrawler', category: 'Soil', note: 'Deep burrowing worm with mating & cocoons' },
+  { id: 'red_wiggler', label: 'Red Wiggler', category: 'Soil', note: 'Humus & litter worm with reproduction cycle' },
+  { id: 'pot_worm', label: 'Pot Worm', category: 'Soil', note: 'Tiny translucent shallow-soil worm' },
+  { id: 'slug', label: 'Slug', category: 'Soil', note: 'Grazes damp litter & moss' },
+  { id: 'snail', label: 'Snail', category: 'Soil', note: 'Banded-shell grazer' },
+  { id: 'cockroach', label: 'Cockroach', category: 'Bugs', note: 'Fast litter detritivore' },
+  { id: 'woodlouse', label: 'Woodlouse', category: 'Bugs', note: 'Rolls into a ball when startled' },
+  { id: 'termite', label: 'Termite', category: 'Bugs', note: 'Colonial underground chamber builder' },
+  { id: 'millipede', label: 'Millipede', category: 'Bugs', note: 'Segmented detritivore that coils up' },
+  { id: 'mole', label: 'Mole', category: 'Mammals', note: 'Digs subsoil tunnels & hunts worms/bugs' },
+  { id: 'wombat', label: 'Wombat', category: 'Mammals', note: 'Digs wide bank burrows & drops cubic scats' },
+  { id: 'flatworm', label: 'Flatworm', category: 'Predators', note: 'Rare hammerhead predator of worms & slugs' },
+  { id: 'centipede', label: 'Centipede', category: 'Predators', note: 'Hunts termites, roaches, woodlice & pot worms' },
+  { id: 'ground_beetle', label: 'Ground Beetle', category: 'Predators', note: 'Hunts slugs, snails, roaches & cocoons' },
+  { id: 'spider', label: 'Wolf Spider', category: 'Predators', note: 'Hunts springtails, roaches, termites & centipedes' },
+  { id: 'frog', label: 'Marsh Frog', category: 'Predators', note: 'Hunts bugs, slugs, worms & striders' },
+  { id: 'robin', label: 'Robin', category: 'Predators', note: 'Hunts worms, mollusks, bugs & millipedes' },
+  { id: 'quoll', label: 'Quoll', category: 'Predators', note: 'Apex predator of moles, frogs, robins & bugs' },
+];
+
+export interface PondCritter {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  phase: number;
+  kind: 'tadpole' | 'strider';
+}
+
+export interface Pollinator {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  kind: 'bee' | 'butterfly';
+  targetPlantId: number | null;
+  targetX: number;
+  targetY: number;
+  pollenCarry: number;
+  wingPhase: number;
+  hue: number;
+  restTimer: number;
+}
+
+export interface ProbeReading {
+  gx: number;
+  gy: number;
+  depthCm: number;
+  material: Material;
+  materialLabel: string;
+  moisture: number;
+  organic: number;
+  nutrients: number;
+  compaction: number;
+  mycelium: number;
+  ph: number;
+  oxygen: number;
+  burrow: number;
+}
+
+export interface SimMetrics {
+  elapsedYears: number;
+  elapsedDays: number;
+  season: Season;
+  plantCount: number;
+  treeCount: number;
+  aquaticCount: number;
+  groundCount: number;
+  speciesCounts: Record<PlantSpecies, number>;
+  hyphaCount: number;
+  mycorrhizalLinks: number;
+  mushroomCount: number;
+  wormCount: number;
+  wormSpeciesCounts: Record<WormSpecies, number>;
+  cocoonCount: number;
+  flatwormCount: number;
+  springtailCount: number;
+  slugCount: number;
+  snailCount: number;
+  arthropodCounts: Record<ArthropodKind, number>;
+  mammalCounts: Record<MammalKind, number>;
+  frogCount: number;
+  robinCount: number;
+  pondCount: number;
+  pollinatorCount: number;
+  avgMoisture: number;
+  avgOrganic: number;
+  avgNutrients: number;
+  avgPh: number;
+  surfaceWaterVol: number;
+  sedimentAccrued: number;
+  ecosystemPhase: 'Bare Mineral' | 'Colonizing' | 'Developing' | 'Symbiotic' | 'Climax Canopy';
+}
+
+export interface PresetMeta {
+  id: PresetId;
+  label: string;
+  summary: string;
+}
+
+export const PRESETS: PresetMeta[] = [
+  {
+    id: 'basin',
+    label: 'Watershed Basin',
+    summary: 'Expansive twin-bank valley with pond, anubias, water lilies, oaks, pines, willows, and deep hyphae.',
+  },
+  {
+    id: 'terrace',
+    label: 'Mineral Terraces',
+    summary: 'Stepped canyon ledges showcasing alluvial fan deposition, cascading runoff, and creeping vines.',
+  },
+  {
+    id: 'barren',
+    label: 'Fresh Bedrock',
+    summary: 'Vast exposed slate awaiting rainfall, sediment buildup, pioneer moss, and succession.',
+  },
+  {
+    id: 'oldgrowth',
+    label: 'Old Growth',
+    summary: 'Deep humus forest with towering varied canopies, shelf fungi, dense mycorrhizae, and rich pond life.',
+  },
+  {
+    id: 'empty',
+    label: 'Empty World',
+    summary: 'Clean blank bedrock slate with no soil, water, flora, fungi, or fauna—build everything from scratch.',
+  },
+];
+
+// Tall vertical cross-section world grid: 320 x 340 = 108,800 cells
+export const GRID_W = 320;
+export const GRID_H = 340;

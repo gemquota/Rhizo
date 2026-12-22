@@ -1,0 +1,586 @@
+import {
+  Bug,
+  ChevronDown,
+  CloudRain,
+  Droplets,
+  Eye,
+  Leaf,
+  Mountain,
+  Pause,
+  Play,
+  Shovel,
+  Sparkles,
+  StepForward,
+  Trees,
+  X,
+} from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  BrushTool,
+  FAUNA_CATALOG,
+  FaunaBrushId,
+  FaunaCategory,
+  FloraCategory,
+  PlantSpecies,
+  SPECIES_CATALOG,
+  SimMetrics,
+  SimParams,
+} from '../simulation/types';
+
+interface ControlPanelProps {
+  open: boolean;
+  onClose: () => void;
+  params: SimParams;
+  onParamChange: <K extends keyof SimParams>(key: K, value: SimParams[K]) => void;
+  onStepOnce: () => void;
+  tool: BrushTool;
+  onToolChange: (tool: BrushTool) => void;
+  species: PlantSpecies;
+  onSpeciesChange: (species: PlantSpecies) => void;
+  faunaSpecies: FaunaBrushId;
+  onFaunaSpeciesChange: (id: FaunaBrushId) => void;
+  showRain: boolean;
+  onToggleRain: () => void;
+  showMycelium: boolean;
+  onToggleMycelium: () => void;
+  showLabels: boolean;
+  onToggleLabels: () => void;
+  startEmpty: boolean;
+  onToggleStartEmpty: () => void;
+  metrics: SimMetrics;
+}
+
+const TOOLS: Array<{ id: BrushTool; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'inspect', label: 'Inspect', icon: Eye },
+  { id: 'rain', label: 'Rain', icon: CloudRain },
+  { id: 'water', label: 'Water', icon: Droplets },
+  { id: 'sediment', label: 'Sediment', icon: Mountain },
+  { id: 'litter', label: 'Litter', icon: Leaf },
+  { id: 'plant', label: 'Plant', icon: Trees },
+  { id: 'spore', label: 'Spore', icon: Sparkles },
+  { id: 'fauna', label: 'Fauna', icon: Bug },
+  { id: 'excavate', label: 'Carve', icon: Shovel },
+];
+
+const FLORA_CATEGORIES: FloraCategory[] = ['Trees', 'Understory', 'Aquatic', 'Ground'];
+const FAUNA_CATEGORIES: FaunaCategory[] = ['Soil', 'Bugs', 'Mammals', 'Predators'];
+
+const SPEEDS = [1, 3, 8];
+
+type ParamKey = Exclude<keyof SimParams, 'timeScale'>;
+
+interface SliderDef {
+  key: ParamKey;
+  label: string;
+  min: number;
+  max: number;
+  format: (v: number) => string;
+}
+
+interface AccordionGroup {
+  id: string;
+  title: string;
+  sliders: SliderDef[];
+}
+
+const SLIDER_GROUPS: AccordionGroup[] = [
+  {
+    id: 'atmosphere',
+    title: 'Atmosphere & Weather',
+    sliders: [
+      { key: 'rainfall', label: 'Rainfall', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'raindropSize', label: 'Raindrop size', min: 0, max: 100, format: (v) => `${(1.2 + v * 0.032).toFixed(1)} mm` },
+      { key: 'cloudCover', label: 'Cloud cover', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'wind', label: 'Wind', min: -100, max: 100, format: (v) => `${(v / 10).toFixed(1)} m/s` },
+      { key: 'temperature', label: 'Temperature', min: 0, max: 100, format: (v) => `${Math.round(2 + (v / 100) * 34)} °C` },
+      { key: 'evaporation', label: 'Evaporation', min: 0, max: 100, format: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'geology',
+    title: 'Geology & Hydrology',
+    sliders: [
+      { key: 'sedimentFlux', label: 'Sediment flux', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'erosionStrength', label: 'Erosion strength', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'infiltrationRate', label: 'Infiltration rate', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'drainageRate', label: 'Drainage rate', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'compactionRate', label: 'Compaction', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'angleOfRepose', label: 'Angle of repose', min: 0, max: 100, format: (v) => `${Math.round(20 + v * 0.35)}°` },
+    ],
+  },
+  {
+    id: 'chemistry',
+    title: 'Chemistry & Substrate',
+    sliders: [
+      { key: 'humusDecay', label: 'Humus decay', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'mineralWeathering', label: 'Mineral weathering', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'nutrientLeaching', label: 'Nutrient leaching', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'targetPh', label: 'Target pH', min: 40, max: 85, format: (v) => (v / 10).toFixed(1) },
+      { key: 'oxygenation', label: 'Oxygenation', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'rootStabilization', label: 'Root stabilization', min: 0, max: 100, format: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'mycology',
+    title: 'Mycology & Fauna',
+    sliders: [
+      { key: 'myceliumActivity', label: 'Mycelium activity', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'anastomosisRate', label: 'Hyphal fusion', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'decompositionRate', label: 'Decomposition', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'fruitingRate', label: 'Fruiting rate', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'wormActivity', label: 'Earthworm activity', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'pollinatorDensity', label: 'Pollinator density', min: 0, max: 100, format: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'botany',
+    title: 'Botany & Growth',
+    sliders: [
+      { key: 'sunlight', label: 'Sunlight', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'growthRate', label: 'Growth rate', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'branchingBias', label: 'Branching bias', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'phototropism', label: 'Phototropism', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'seedDispersal', label: 'Seed dispersal', min: 0, max: 100, format: (v) => `${v}%` },
+      { key: 'litterShedding', label: 'Litter shedding', min: 0, max: 100, format: (v) => `${v}%` },
+    ],
+  },
+];
+
+interface SliderRowProps {
+  label: string;
+  value: number;
+  displayValue: string;
+  min: number;
+  max: number;
+  onChange: (value: number) => void;
+}
+
+function SliderRow({ label, value, displayValue, min, max, onChange }: SliderRowProps) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-[#c5c4bc]">{label}</span>
+        <span className="font-mono tabular-nums text-[#eceae2]">{displayValue}</span>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="specimen-slider"
+        aria-label={label}
+      />
+    </div>
+  );
+}
+
+export function ControlPanel({
+  open,
+  onClose,
+  params,
+  onParamChange,
+  onStepOnce,
+  tool,
+  onToolChange,
+  species,
+  onSpeciesChange,
+  faunaSpecies,
+  onFaunaSpeciesChange,
+  showRain,
+  onToggleRain,
+  showMycelium,
+  onToggleMycelium,
+  showLabels,
+  onToggleLabels,
+  startEmpty,
+  onToggleStartEmpty,
+  metrics,
+}: ControlPanelProps) {
+  const isPaused = params.timeScale === 0;
+  const [speciesCat, setSpeciesCat] = useState<FloraCategory>('Trees');
+  const [faunaCat, setFaunaCat] = useState<FaunaCategory>('Soil');
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({
+    atmosphere: true,
+    geology: true,
+    chemistry: false,
+    mycology: false,
+    botany: false,
+  });
+
+  const toggleGroup = (id: string) => {
+    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const visibleSpecies = SPECIES_CATALOG.filter((s) => s.category === speciesCat);
+  const visibleFauna = FAUNA_CATALOG.filter((f) => f.category === faunaCat);
+
+  return (
+    <aside
+      className={`fixed top-12 bottom-0 right-0 z-30 flex w-[min(324px,92vw)] flex-col border-l border-[#273029]/90 bg-[#101412]/88 backdrop-blur-md transition-transform duration-200 ease-out ${
+        open ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none'
+      }`}
+      aria-label="Simulation controls"
+      aria-hidden={!open}
+    >
+      {/* Drawer Header */}
+      <div className="flex shrink-0 items-center justify-between border-b border-[#242b26]/80 px-4 py-2.5">
+        <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[#9aa39a]">
+          Controls · 30 Parameters
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close controls panel"
+          className="flex h-6 w-6 items-center justify-center rounded text-[#8e978e] transition-colors hover:bg-[#1e2520] hover:text-[#eceae2] cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto specimen-scroll">
+        {/* Time & Playback */}
+        <section className="border-b border-[#242b26]/80 px-4 py-3">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-medium text-[#9aa39a]">Time</h2>
+            <span className="font-mono text-[11px] tabular-nums text-[#b5bdb4]">
+              {metrics.season} · Day {metrics.elapsedDays}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onParamChange('timeScale', isPaused ? 1 : 0)}
+              className={`flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isPaused
+                  ? 'bg-[#52a675] text-[#0c120e] hover:bg-[#62b886]'
+                  : 'bg-[#202822] text-[#eceae2] hover:bg-[#2a342c]'
+              }`}
+            >
+              {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              {isPaused ? 'Resume' : 'Pause'}
+            </button>
+            <button
+              type="button"
+              onClick={onStepOnce}
+              title="Advance one step"
+              aria-label="Advance one step"
+              className="flex items-center justify-center rounded-md bg-[#1b211d] px-2 py-1.5 text-[#c5c4bc] transition-colors hover:bg-[#252e27] hover:text-[#eceae2] cursor-pointer"
+            >
+              <StepForward className="h-3.5 w-3.5" />
+            </button>
+            <div className="ml-auto flex items-center gap-0.5 rounded-md border border-[#242b26] bg-[#0e1210]/80 p-0.5">
+              {SPEEDS.map((spd) => {
+                const active = params.timeScale === spd;
+                return (
+                  <button
+                    key={spd}
+                    type="button"
+                    onClick={() => onParamChange('timeScale', spd)}
+                    className={`rounded px-2 py-1 font-mono text-[11px] tabular-nums transition-colors whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'bg-[#273129] text-[#eceae2]'
+                        : 'text-[#899289] hover:text-[#d0cfc6]'
+                    }`}
+                  >
+                    {spd}×
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <label className="mt-2.5 flex items-center justify-between border-t border-[#202622]/70 pt-2 text-[11px] text-[#a7b0a6] cursor-pointer select-none">
+            <span>Start with empty world</span>
+            <input
+              type="checkbox"
+              checked={startEmpty}
+              onChange={onToggleStartEmpty}
+              className="h-3.5 w-3.5 accent-[#52a675] cursor-pointer"
+            />
+          </label>
+        </section>
+
+        {/* Field Tools */}
+        <section className="border-b border-[#242b26]/80 px-4 py-3">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-medium text-[#9aa39a]">Field Tools</h2>
+            <span className="text-[10px] text-[#7f897f]">
+              {tool === 'inspect'
+                ? 'Drag to pan · hover to probe'
+                : tool === 'plant' || tool === 'spore' || tool === 'worm' || tool === 'fauna'
+                  ? 'Tap canvas'
+                  : 'Hold & drag'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {TOOLS.map((t) => {
+              const Icon = t.icon;
+              const active = tool === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => onToolChange(t.id)}
+                  className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-[#243128] text-[#eceae2] ring-1 ring-[#52a675]/60'
+                      : 'bg-[#181e1a]/90 text-[#98a198] hover:bg-[#202722] hover:text-[#e2e0d7]'
+                  }`}
+                >
+                  <Icon className="h-3 w-3 shrink-0" />
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {tool === 'plant' && (
+            <div className="mt-2.5 border-t border-[#222923] pt-2.5">
+              <div className="mb-1.5 flex items-center gap-1">
+                {FLORA_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setSpeciesCat(cat)}
+                    className={`flex-1 rounded py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      speciesCat === cat
+                        ? 'bg-[#263229] text-[#eceae2]'
+                        : 'bg-[#151a17] text-[#838c83] hover:text-[#cfcec6]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {visibleSpecies.map((s) => {
+                  const active = species === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => onSpeciesChange(s.id)}
+                      title={s.clonal ? `${s.label} · clonal colony organism (spreads via runners/rhizomes)` : s.label}
+                      className={`flex items-center justify-between rounded px-2 py-1 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#2b3b2f] text-[#eceae2] ring-1 ring-[#64b585]/55'
+                          : 'bg-[#181e1a]/85 text-[#98a198] hover:text-[#e2e0d7]'
+                      }`}
+                    >
+                      <span>{s.label}</span>
+                      {s.clonal && (
+                        <span
+                          className="ml-1 font-mono text-[9px] text-[#7ea888]"
+                          aria-label="clonal colony"
+                        >
+                          *
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-[10px] text-[#727c73]">* spreads via underground runners or rhizomes</p>
+            </div>
+          )}
+
+          {tool === 'fauna' && (
+            <div className="mt-2.5 border-t border-[#222923] pt-2.5">
+              <div className="mb-1.5 flex items-center gap-1">
+                {FAUNA_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setFaunaCat(cat)}
+                    className={`flex-1 rounded py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      faunaCat === cat
+                        ? 'bg-[#263229] text-[#eceae2]'
+                        : 'bg-[#151a17] text-[#838c83] hover:text-[#cfcec6]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {visibleFauna.map((f) => {
+                  const active = faunaSpecies === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => onFaunaSpeciesChange(f.id)}
+                      title={f.note}
+                      className={`flex items-center justify-between rounded px-2 py-1 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#2f3428] text-[#eceae2] ring-1 ring-[#a8b564]/55'
+                          : 'bg-[#181e1a]/85 text-[#98a198] hover:text-[#e2e0d7]'
+                      }`}
+                    >
+                      <span>{f.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Display Toggles */}
+        <section className="border-b border-[#242b26]/80 px-4 py-2.5">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleRain}
+              className={`flex-1 rounded py-1.5 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                showRain
+                  ? 'bg-[#212b28] text-[#bfe3f0]'
+                  : 'bg-[#171c18]/80 text-[#7c857c] hover:text-[#c7c6be]'
+              }`}
+            >
+              Raindrops
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMycelium}
+              className={`flex-1 rounded py-1.5 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                showMycelium
+                  ? 'bg-[#2b2a20] text-[#ebdcae]'
+                  : 'bg-[#171c18]/80 text-[#7c857c] hover:text-[#c7c6be]'
+              }`}
+            >
+              Hyphae
+            </button>
+            <button
+              type="button"
+              onClick={onToggleLabels}
+              className={`flex-1 rounded py-1.5 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                showLabels
+                  ? 'bg-[#232924] text-[#eceae2]'
+                  : 'bg-[#171c18]/80 text-[#7c857c] hover:text-[#c7c6be]'
+              }`}
+            >
+              Horizons
+            </button>
+          </div>
+        </section>
+
+        {/* 5 Collapsible Accordion Groups (30 Sliders) */}
+        <section className="border-b border-[#242b26]/80">
+          {SLIDER_GROUPS.map((group) => {
+            const isOpen = !!expanded[group.id];
+            return (
+              <div key={group.id} className="border-b border-[#202622]/70 last:border-b-0">
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(group.id)}
+                  className="flex w-full items-center justify-between px-4 py-2.5 text-left transition-colors hover:bg-[#171d19]/70 cursor-pointer"
+                  aria-expanded={isOpen}
+                >
+                  <span className="text-xs font-medium text-[#b5bdb4]">{group.title}</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 text-[#7f897f] transition-transform duration-150 ${
+                      isOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {isOpen && (
+                  <div className="space-y-2.5 px-4 pb-3.5 pt-0.5">
+                    {group.sliders.map((s) => (
+                      <SliderRow
+                        key={s.key}
+                        label={s.label}
+                        value={params[s.key]}
+                        displayValue={s.format(params[s.key])}
+                        min={s.min}
+                        max={s.max}
+                        onChange={(v) => onParamChange(s.key, v)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </section>
+
+        {/* Substrate & Ecology Profile */}
+        <section className="space-y-2.5 px-4 py-3.5">
+          <div className="flex items-baseline justify-between">
+            <h2 className="text-xs font-medium text-[#9aa39a]">Substrate Profile</h2>
+            <span className="text-[11px] text-[#74b98d]">{metrics.ecosystemPhase}</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Moisture</span>
+              <span className="font-mono tabular-nums text-[#9ed0e4]">{metrics.avgMoisture}%</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Humus</span>
+              <span className="font-mono tabular-nums text-[#cfa878]">{metrics.avgOrganic}%</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Nutrients</span>
+              <span className="font-mono tabular-nums text-[#8ecf96]">{metrics.avgNutrients}%</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Avg pH</span>
+              <span className="font-mono tabular-nums text-[#d8cf9c]">{metrics.avgPh.toFixed(1)}</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Sediment Δ</span>
+              <span className="font-mono tabular-nums text-[#eceae2]">
+                {metrics.sedimentAccrued >= 0 ? '+' : ''}
+                {metrics.sedimentAccrued.toFixed(1)} cm
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Hyphae</span>
+              <span className="font-mono tabular-nums text-[#e6d7ae]">{metrics.hyphaCount}</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Root links</span>
+              <span className="font-mono tabular-nums text-[#ecd896]">{metrics.mycorrhizalLinks}</span>
+            </div>
+            <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+              <span className="text-[#8e978e]">Mushrooms</span>
+              <span className="font-mono tabular-nums text-[#e0c79e]">{metrics.mushroomCount}</span>
+            </div>
+            <div className="flex items-baseline justify-between pb-0.5">
+              <span className="text-[#8e978e]">Flora</span>
+              <span className="font-mono tabular-nums text-[#95cf9f]">{metrics.plantCount}</span>
+            </div>
+            <div className="flex items-baseline justify-between pb-0.5">
+              <span className="text-[#8e978e]">Year</span>
+              <span className="font-mono tabular-nums text-[#c5c4bc]">{metrics.elapsedYears.toFixed(2)}</span>
+            </div>
+          </div>
+
+          <p className="pt-0.5 text-[11px] leading-relaxed text-[#7c857c]">
+            {metrics.treeCount} trees · {metrics.aquaticCount} aquatic · {metrics.groundCount} ground ·{' '}
+            {Math.max(0, metrics.plantCount - metrics.treeCount - metrics.aquaticCount - metrics.groundCount)} understory
+          </p>
+          <p className="text-[11px] leading-relaxed text-[#8d968a]">
+            {metrics.wormSpeciesCounts.nightcrawler} nightcrawlers · {metrics.wormSpeciesCounts.red_wiggler} wigglers ·{' '}
+            {metrics.wormSpeciesCounts.pot_worm} pot worms · {metrics.cocoonCount} cocoons ·{' '}
+            {metrics.flatwormCount} flatworms
+          </p>
+          <p className="text-[11px] leading-relaxed text-[#838d82]">
+            {metrics.slugCount} slugs · {metrics.snailCount} snails · {metrics.springtailCount} springtails ·{' '}
+            {metrics.arthropodCounts.cockroach} roaches · {metrics.arthropodCounts.woodlouse} woodlice ·{' '}
+            {metrics.arthropodCounts.termite} termites · {metrics.arthropodCounts.millipede} millipedes
+          </p>
+          <p className="text-[11px] leading-relaxed text-[#969182]">
+            {metrics.arthropodCounts.centipede} centipedes · {metrics.arthropodCounts.ground_beetle} beetles ·{' '}
+            {metrics.arthropodCounts.spider} spiders · {metrics.frogCount} frogs · {metrics.robinCount} robins
+          </p>
+          <p className="text-[11px] leading-relaxed text-[#9e9484]">
+            {metrics.mammalCounts.mole} moles · {metrics.mammalCounts.wombat} wombats ·{' '}
+            {metrics.mammalCounts.quoll} quolls · {metrics.pondCount} pond · {metrics.pollinatorCount} pollinators
+          </p>
+        </section>
+      </div>
+    </aside>
+  );
+}

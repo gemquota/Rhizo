@@ -1,0 +1,6 @@
+{
+  "name": "Rhizosphere",
+  "description": "An interactive geological and botanical cross-section simulation where rain and sediment accrue with physics, mycelium networks decompose organic matter, and procedural plants slowly grow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
