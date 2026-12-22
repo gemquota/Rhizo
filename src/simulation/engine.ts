@@ -23,9 +23,12 @@ import {
 } from './snapshot';
 import {
   Arthropod,
+  BudgetLedgerState,
+  BudgetResource,
   ArthropodKind,
   BrushTool,
   DEFAULT_PARAMS,
+  DeathCause,
   Earthworm,
   FaunaBrushId,
   Flatworm,
@@ -45,10 +48,12 @@ import {
   PlantNode,
   PlantSpecies,
   Pollinator,
+  presetParams,
   PondCritter,
   PresetId,
   ProbeReading,
   RainDrop,
+  ResourceBudgetMetrics,
   Robin,
   RootNode,
   Season,
@@ -92,6 +97,17 @@ const MAX_RAIN = 620;
 const MAX_SPLASH = 520;
 const MAX_SPORES = 220;
 const MAX_MUSHROOMS = 64;
+/** Worm carrying capacity: smaller worms, many more of them. */
+export const MAX_WORMS = 150;
+export const MAX_COCOONS = 72;
+/** Carbon held in one mushroom fruiting body, in budget units. */
+const MUSHROOM_CARBON = 0.16;
+/** Surface-water depth cap per column; overflow is accounted runoff. */
+const MAX_SURFACE_WATER = 36;
+/** Infiltration/percolation permeability by Material id (Air, Bedrock,
+ * Clay, Sand, Loam, Litter); same values the ternary chains used. */
+const SURFACE_PERM = [0.02, 0.02, 0.09, 0.42, 0.28, 0.48];
+const PERCOLATION_PERM = [0.09, 0.09, 0.09, 0.5, 0.26, 0.34];
 
 /** Fixed simulation timestep (seconds of sim time at 1x). */
 export const FIXED_DT = 1 / 60;
@@ -104,9 +120,52 @@ export const MAX_STEPS_PER_FRAME = 32;
 
 const TREE_SPECIES: PlantSpecies[] = ['oak', 'birch', 'pine', 'willow', 'aspen'];
 const CLONAL_SPECIES: PlantSpecies[] = ['aspen', 'agave', 'grass', 'reed', 'anubias', 'lily', 'moss'];
+// Set mirrors of the lists above for hot per-plant checks; membership
+// results are identical to Array.includes.
+const TREE_SPECIES_SET: ReadonlySet<PlantSpecies> = new Set(TREE_SPECIES);
+const CLONAL_SPECIES_SET: ReadonlySet<PlantSpecies> = new Set(CLONAL_SPECIES);
+
+/**
+ * Species life-history traits for the budget/mortality model.
+ * Lifespans are in sim-seconds (one sim-year is ~203 sim-seconds at the
+ * elapsed-days rate), biomass is mature carbon in budget units at scale 1,
+ * and lightNeed is the fraction of full sunlight below which light stress
+ * begins (ferns/moss are shade-tolerant, agave/grass are not).
+ */
+export const SPECIES_TRAITS: Record<
+  PlantSpecies,
+  { lifespan: number; biomass: number; lightNeed: number; waterNeed: number }
+> = {
+  oak: { lifespan: 3400, biomass: 34, lightNeed: 0.42, waterNeed: 0.5 },
+  birch: { lifespan: 1900, biomass: 22, lightNeed: 0.5, waterNeed: 0.52 },
+  pine: { lifespan: 3200, biomass: 28, lightNeed: 0.48, waterNeed: 0.38 },
+  willow: { lifespan: 2300, biomass: 27, lightNeed: 0.44, waterNeed: 0.78 },
+  aspen: { lifespan: 1700, biomass: 20, lightNeed: 0.52, waterNeed: 0.5 },
+  shrub: { lifespan: 1100, biomass: 7, lightNeed: 0.38, waterNeed: 0.45 },
+  bush: { lifespan: 1000, biomass: 6, lightNeed: 0.4, waterNeed: 0.46 },
+  grass: { lifespan: 520, biomass: 1.1, lightNeed: 0.46, waterNeed: 0.42 },
+  fern: { lifespan: 850, biomass: 2.2, lightNeed: 0.18, waterNeed: 0.62 },
+  wildflower: { lifespan: 300, biomass: 0.9, lightNeed: 0.5, waterNeed: 0.44 },
+  vine: { lifespan: 950, biomass: 4.5, lightNeed: 0.34, waterNeed: 0.48 },
+  agave: { lifespan: 1400, biomass: 3.2, lightNeed: 0.58, waterNeed: 0.16 },
+  reed: { lifespan: 650, biomass: 2.4, lightNeed: 0.46, waterNeed: 0.85 },
+  anubias: { lifespan: 800, biomass: 1.6, lightNeed: 0.22, waterNeed: 0.95 },
+  lily: { lifespan: 700, biomass: 1.8, lightNeed: 0.52, waterNeed: 0.95 },
+  moss: { lifespan: 900, biomass: 0.7, lightNeed: 0.14, waterNeed: 0.66 },
+};
+
+function emptyLedger(): BudgetLedgerState {
+  return {
+    initial: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
+    inputs: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
+    outputs: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
+    fluxes: {},
+    plantDeathsByCause: { drought: 0, starvation: 0, senescence: 0 },
+  };
+}
 
 function computeGrowthStage(species: PlantSpecies, maturity: number, age: number): GrowthStage {
-  const isTree = TREE_SPECIES.includes(species);
+  const isTree = TREE_SPECIES_SET.has(species);
   if (maturity < 0.08 && age < 2) return 'Seed';
   if (maturity < 0.22) return 'Seedling';
   if (isTree) {
@@ -188,6 +247,20 @@ export class TerrariumEngine {
   soilDirty = true;
   strataClock = 0;
 
+  /**
+   * Closed resource-budget ledger. Units are internal but consistent:
+   * 1 water unit = one saturated soil cell (moisture 1.0) or one unit of
+   * surface-water depth in a column; 1 carbon unit = one cell at organic
+   * 1.0 or one unit of plant biomass; 1 nutrient unit = one cell at
+   * nutrients 1.0. Storage is recomputed from world state (soil fields +
+   * surface water + in-flight rain/particles + plant buffers/biomass +
+   * mushrooms), so closureError = storage - (initial + in - out) exposes
+   * any unaccounted creation/destruction. Inactive while a preset is being
+   * constructed; reset with initial = preset storage when construction ends.
+   */
+  ledger: BudgetLedgerState = emptyLedger();
+  private ledgerActive = false;
+
   private nextHyphaId = 1;
   private nextColonyId = 1;
   private nextMushroomId = 1;
@@ -203,6 +276,26 @@ export class TerrariumEngine {
   private seedRainTimer = 0;
   private windPhase = 0;
   private hydroRowCursor = 0; // staggered updates for smooth 60fps on 320x340
+  /** Count of hyphae with dockedPlantId set, maintained at every mutation
+   * point (addHyphaNode, killPlant undocking, preset load, snapshot
+   * restore) so updateMycelium can skip the colony scan when none are
+   * docked, which is the common case once hyphae hit their cap. */
+  private dockedHyphaCount = 0;
+  /** Reused scratch buffers (no per-tick allocation). Root cell indices are
+   * only live during a plant's uptake phase, before any nested spawnPlant
+   * call can reuse them; blossom lists are only live within updateFauna. */
+  private rootCellScratch = new Int32Array(128);
+  /** Cells that have ever held myceliumField > 0 since the last preset
+   * load / snapshot restore. ~96% of the field is exactly zero (sparse
+   * hypha stamps), and zero cells stay zero under decay, so the decay
+   * pass only needs to visit these. Maintained in updateMyceliumField
+   * (stamp adds), loadPreset (clear) and restoreSnapshot (rebuild). */
+  private myceliumActiveCells = new Int32Array(GRID_W * GRID_H);
+  private myceliumActiveMark = new Uint8Array(GRID_W * GRID_H);
+  private myceliumActiveCount = 0;
+  private blossomPlantIds: number[] = [];
+  private blossomX: number[] = [];
+  private blossomY: number[] = [];
 
   constructor(initialPreset: PresetId = 'basin', seed: string = DEFAULT_SEED) {
     this.material = new Uint8Array(this.size);
@@ -239,9 +332,161 @@ export class TerrariumEngine {
     return this.material[y * this.width + x] !== Material.Air;
   }
 
+
+  /** Record a named flux; direction decides in/out accounting. Internal
+   * transfers between tracked pools only appear in the flux table. */
+  recordFlux(resource: BudgetResource, name: string, amount: number, direction: 'in' | 'out' | 'internal'): void {
+    this.recordFluxKey(`${resource}.${name}`, resource, amount, direction);
+  }
+
+  /** recordFlux with a precomputed "resource.name" key. Hot callers (per
+   * worm, per plant) pass a string literal so no key string is allocated
+   * or rehashed on every call; accounting is identical. */
+  recordFluxKey(key: string, resource: BudgetResource, amount: number, direction: 'in' | 'out' | 'internal'): void {
+    if (!this.ledgerActive || !Number.isFinite(amount) || amount === 0) return;
+    const fluxes = this.ledger.fluxes;
+    fluxes[key] = (fluxes[key] ?? 0) + amount;
+    if (direction === 'internal') return;
+    const totals = direction === 'in' ? this.ledger.inputs : this.ledger.outputs;
+    if (resource === 'water') totals.water += amount;
+    else if (resource === 'carbon') totals.carbon += amount;
+    else if (resource === 'nutrients') totals.nutrients += amount;
+    else totals.biomass += amount;
+  }
+
+  /** Current storage per resource, recomputed from world state. */
+  budgetStorage(): Record<BudgetResource, number> {
+    let water = 0;
+    let carbon = 0;
+    let nutrients = 0;
+    let biomass = 0;
+    for (let i = 0; i < this.size; i++) {
+      water += this.moisture[i];
+      carbon += this.organic[i];
+      nutrients += this.nutrients[i];
+    }
+    for (let x = 0; x < this.width; x++) water += this.surfaceWater[x];
+    for (const r of this.rain) water += r.water;
+    for (const sp of this.splashes) {
+      water += sp.water ?? 0;
+      carbon += sp.organic ?? 0;
+      nutrients += sp.mineral ?? 0;
+    }
+    for (const plant of this.plants) {
+      water += plant.waterBuffer;
+      nutrients += plant.nutrientBuffer + plant.nutrientStore;
+      carbon += plant.biomass;
+      biomass += plant.biomass;
+    }
+    carbon += this.mushrooms.length * MUSHROOM_CARBON;
+    return { water, carbon, nutrients, biomass };
+  }
+
+  /** Start a fresh ledger from the current world state. */
+  resetLedger(): void {
+    this.ledger = emptyLedger();
+    this.ledger.initial = this.budgetStorage();
+    this.ledgerActive = true;
+  }
+
+  budgetMetrics(): Record<BudgetResource, ResourceBudgetMetrics> {
+    const storage = this.budgetStorage();
+    const out = {} as Record<BudgetResource, ResourceBudgetMetrics>;
+    for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as BudgetResource[]) {
+      const initial = this.ledger.initial[resource];
+      const input = this.ledger.inputs[resource];
+      const output = this.ledger.outputs[resource];
+      const closureError = storage[resource] - (initial + input - output);
+      const throughput = Math.max(1, initial + input + output);
+      out[resource] = {
+        initial,
+        storage: storage[resource],
+        input,
+        output,
+        closureError,
+        closureRelative: Math.abs(closureError) / throughput,
+      };
+    }
+    return out;
+  }
+
+  /**
+   * Add an amount to a 0..1 soil field cell, returning the amount that did
+   * not fit. Callers account the overflow in the ledger instead of letting
+   * a clamp silently destroy mass.
+   */
+  private addToField(field: Float32Array, i: number, amount: number): number {
+    if (amount <= 0) return 0;
+    const room = Math.max(0, 1 - field[i]);
+    const added = Math.min(room, amount);
+    field[i] += added;
+    return amount - added;
+  }
+
+  /** Add surface water to a column; returns overflow above the depth cap. */
+  private addSurfaceWater(x: number, amount: number): number {
+    if (amount <= 0) return 0;
+    const room = Math.max(0, MAX_SURFACE_WATER - this.surfaceWater[x]);
+    const added = Math.min(room, amount);
+    this.surfaceWater[x] += added;
+    return amount - added;
+  }
+
+  /**
+   * Fauna soil exchange: consume soil organic matter and return part of it
+   * as organic matter plus mineralised nutrients. The unreturned carbon is
+   * respired. This replaces the old free creation of organic/nutrients by
+   * worms, termites and other detritivores. Returns nutrients actually added.
+   */
+  faunaSoilExchange(ci: number, organicConsume: number, organicReturn: number, nutrientReturn: number): number {
+    if (this.material[ci] === Material.Air || this.material[ci] === Material.Bedrock) return 0;
+    const consumed = Math.min(this.organic[ci], Math.max(0, organicConsume));
+    if (consumed <= 0) return 0;
+    const scale = consumed / Math.max(1e-9, organicConsume);
+    this.organic[ci] -= consumed;
+    const returned = Math.min(consumed, organicReturn * scale);
+    // addToField inlined (called per worm per fauna tick)
+    const organicAdded = returned <= 0 ? 0 : Math.min(Math.max(0, 1 - this.organic[ci]), returned);
+    this.organic[ci] += organicAdded;
+    const organicOverflow = returned <= 0 ? 0 : returned - organicAdded;
+    const nutrientWanted = nutrientReturn * scale;
+    const nutrientAddedRaw = nutrientWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.nutrients[ci]), nutrientWanted);
+    this.nutrients[ci] += nutrientAddedRaw;
+    const nutrientOverflow = nutrientWanted <= 0 ? 0 : nutrientWanted - nutrientAddedRaw;
+    const nutrientAdded = nutrientWanted - nutrientOverflow;
+    const respired = consumed - returned + organicOverflow;
+    if (respired > 0) this.recordFluxKey('carbon.faunaRespiration', 'carbon', respired, 'out');
+    if (nutrientAdded > 0) this.recordFluxKey('nutrients.faunaMineralisation', 'nutrients', nutrientAdded, 'in');
+    return nutrientAdded;
+  }
+
+  /**
+   * Deposit organic matter + nutrients from fauna (scat, carcasses). The
+   * food behind it comes from outside the tracked pools (grazing, prey), so
+   * what actually lands is an accounted external input; clamp overflow is
+   * an accounted output.
+   */
+  faunaDeposit(ci: number, organicAmount: number, nutrientAmount: number): void {
+    if (this.material[ci] === Material.Air || this.material[ci] === Material.Bedrock) return;
+    const organicOverflow = this.addToField(this.organic, ci, organicAmount);
+    const nutrientOverflow = this.addToField(this.nutrients, ci, nutrientAmount);
+    this.recordFluxKey('carbon.faunaImport', 'carbon', organicAmount, 'in');
+    this.recordFluxKey('nutrients.faunaImport', 'nutrients', nutrientAmount, 'in');
+    if (organicOverflow > 0) this.recordFluxKey('carbon.clampOverflow', 'carbon', organicOverflow, 'out');
+    if (nutrientOverflow > 0) this.recordFluxKey('nutrients.clampOverflow', 'nutrients', nutrientOverflow, 'out');
+  }
+
   loadPreset(preset: PresetId, seed: string = this.seed): void {
     this.preset = preset;
     this.seed = normaliseSeed(seed);
+    // Preset (re)selection restores that preset's default parameters
+    // (Empty World defaults are tuned for substrate creation), preserving
+    // only the playback speed. Callers that must keep user sliders (seed
+    // changes) re-apply them after loading.
+    const timeScale = this.params.timeScale;
+    this.params = { ...presetParams(preset), timeScale };
+    this.ledgerActive = false;
+    this.ledger = emptyLedger();
     this.rng = createRngStreams(this.seed, preset);
     this.accumulator = 0;
     this.sedAccumulator = 0;
@@ -262,6 +507,8 @@ export class TerrariumEngine {
     this.phField.fill(6.5);
     this.oxygenField.fill(0.75);
     this.myceliumField.fill(0);
+    this.myceliumActiveMark.fill(0);
+    this.myceliumActiveCount = 0;
     this.burrowField.fill(0);
     this.strataLayer.fill(0);
     this.surfaceWater.fill(0);
@@ -271,6 +518,28 @@ export class TerrariumEngine {
     this.splashes = [];
     this.spores = [];
     this.hyphae = [];
+    this.dockedHyphaCount = 0;
+    // Migrate plants from older snapshots that lack budget/mortality fields.
+    for (const plant of this.plants) {
+      const traits = SPECIES_TRAITS[plant.species] ?? SPECIES_TRAITS.grass;
+      const individual = plant.scale / plantScaleFor(plant.species);
+      if (!Number.isFinite(plant.biomass)) {
+        const frac = 0.03 + 0.97 * Math.pow(clamp(plant.maturity ?? 0, 0, 1), 1.15);
+        plant.biomass = traits.biomass * individual * individual * frac;
+      }
+      if (!Number.isFinite(plant.nutrientStore)) plant.nutrientStore = plant.biomass * 0.035;
+      if (!Number.isFinite(plant.lifespan)) plant.lifespan = traits.lifespan;
+      if (!Number.isFinite(plant.health)) plant.health = 0.92;
+      plant.stress = Number.isFinite(plant.stress) ? plant.stress : 0;
+      plant.stressWater = Number.isFinite(plant.stressWater) ? plant.stressWater : 0;
+      plant.stressNutrient = Number.isFinite(plant.stressNutrient) ? plant.stressNutrient : 0;
+      plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
+      plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
+      if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
+        plant.stressExposure = { drought: 0, starvation: 0, senescence: 0 };
+      }
+    }
+
     this.hyphaMap.clear();
     this.hyphaChildren.clear();
     this.pulses = [];
@@ -684,7 +953,50 @@ export class TerrariumEngine {
       this.seedStarterRain(210);
     }
 
+    this.seedWormPopulation(preset);
     this.updateMyceliumField();
+    // Everything the preset injected is initial storage, not a flux.
+    this.resetLedger();
+  }
+
+  /**
+   * Top up preset worm populations: worms are smaller now, so soil presets
+   * carry several dozen. Positions/stages use the ecology RNG stream, so
+   * populations are reproducible per seed. Empty World starts worm-free
+   * (no soil yet); worms arrive via the brush or not at all.
+   */
+  private seedWormPopulation(preset: PresetId): void {
+    const target =
+      preset === 'basin' ? 38 : preset === 'oldgrowth' ? 42 : preset === 'terrace' ? 24 : preset === 'barren' ? 6 : 0;
+    const speciesCycle: WormSpecies[] = [
+      'nightcrawler', 'red_wiggler', 'pot_worm', 'red_wiggler',
+      'nightcrawler', 'pot_worm', 'red_wiggler', 'pot_worm',
+    ];
+    let attempts = 0;
+    let spawned = this.worms.length;
+    while (spawned < target && attempts < target * 6) {
+      attempts++;
+      const species = speciesCycle[attempts % speciesCycle.length];
+      const x = 12 + this.rng.ecology.next() * (this.width - 24);
+      const depth = species === 'nightcrawler' ? 9 + this.rng.ecology.next() * 9 : species === 'red_wiggler' ? 3.5 + this.rng.ecology.next() * 4 : 2 + this.rng.ecology.next() * 3;
+      const before = this.worms.length;
+      const stage: WormStage = this.rng.ecology.next() < 0.45 ? 'Clitellate' : this.rng.ecology.next() < 0.7 ? 'Adult' : 'Juvenile';
+      this.spawnWormSpecies(x, this.surfaceY[Math.floor(x)] + depth, species, stage);
+      if (this.worms.length > before) spawned++;
+    }
+    const cocoonTarget = Math.floor(target / 5);
+    for (let i = this.wormCocoons.length; i < cocoonTarget; i++) {
+      const x = 16 + this.rng.ecology.next() * (this.width - 32);
+      const species = speciesCycle[i % speciesCycle.length];
+      this.wormCocoons.push({
+        id: this.nextFaunaId++,
+        x,
+        y: this.surfaceY[Math.floor(x)] + 3 + this.rng.ecology.next() * 6,
+        species,
+        incubation: this.rng.ecology.next() * 8,
+        duration: species === 'pot_worm' ? 9 : species === 'red_wiggler' ? 13 : 17,
+      });
+    }
   }
 
   private seedStarterRain(count: number): void {
@@ -696,14 +1008,14 @@ export class TerrariumEngine {
         vy: 42 + this.rng.weather.next() * 20,
         size: (0.75 + this.rng.weather.next() * 0.75) * SCALE.rain,
         alpha: 0.25 + this.rng.weather.next() * 0.42,
-        water: 0.22,
+        water: 0.024,
       });
     }
   }
 
   private spawnBracketFungiForTrees(): void {
     for (const p of this.plants) {
-      if (TREE_SPECIES.includes(p.species) && p.maturity > 0.5 && this.rng.fungi.next() < 0.72) {
+      if (TREE_SPECIES_SET.has(p.species) && p.maturity > 0.5 && this.rng.fungi.next() < 0.72) {
         const trunkNode = p.nodes.find((n) => n.kind === 'stem' && n.depth >= 1 && n.depth <= 3);
         if (!trunkNode) continue;
         this.mushrooms.push({
@@ -860,6 +1172,10 @@ export class TerrariumEngine {
     while (this.rainAccumulator >= 1 && this.rain.length < MAX_RAIN) {
       this.rainAccumulator -= 1;
       const windVx = this.getWindAt(0);
+      // Drop water is budget-calibrated: at default rainfall the input
+      // (~3 units/s) roughly balances evaporation + transpiration +
+      // drainage instead of flooding every column to its cap.
+      const dropWater = (0.014 + (this.params.rainfall / 100) * 0.016) * sizeMul;
       this.rain.push({
         x: this.rng.weather.next() * (this.width + 48) - 24,
         y: -3 - this.rng.weather.next() * 10,
@@ -867,8 +1183,9 @@ export class TerrariumEngine {
         vy: 44 + (this.params.rainfall / 100) * 24 + this.rng.weather.next() * 12,
         size: (0.65 + this.rng.weather.next() * 0.7) * sizeMul * SCALE.rain,
         alpha: 0.24 + this.rng.weather.next() * 0.42,
-        water: (0.16 + (this.params.rainfall / 100) * 0.18) * sizeMul,
+        water: dropWater,
       });
+      this.recordFlux('water', 'rain', dropWater, 'in');
     }
 
     const sedRate = (this.params.sedimentFlux / 100) * 11;
@@ -877,6 +1194,7 @@ export class TerrariumEngine {
       this.sedAccumulator -= 1;
       const x = this.rng.weather.next() * this.width;
       const mat = this.rng.weather.next() > 0.34 ? Material.Sand : this.rng.weather.next() > 0.42 ? Material.Clay : Material.Loam;
+      const sedOrganic = mat === Material.Loam ? 0.45 : 0.08;
       this.splashes.push({
         x,
         y: -1 - this.rng.weather.next() * 6,
@@ -888,9 +1206,14 @@ export class TerrariumEngine {
         kind: 'sediment',
         color: mat === Material.Sand ? '#b5976d' : mat === Material.Clay ? '#8f6f52' : '#5e4b39',
         material: mat,
-        organic: mat === Material.Loam ? 0.45 : 0.08,
+        organic: sedOrganic,
         mineral: 0.36,
+        water: 0.18,
       });
+      // Aeolian/fluvial sediment is an external input to all three pools.
+      this.recordFlux('carbon', 'sedimentInput', sedOrganic, 'in');
+      this.recordFlux('nutrients', 'sedimentInput', 0.36, 'in');
+      this.recordFlux('water', 'sedimentInput', 0.18, 'in');
     }
 
     const windBase = this.getWindAt(30);
@@ -902,6 +1225,7 @@ export class TerrariumEngine {
       r.y += r.vy * dt;
 
       if (r.x < -30 || r.x > this.width + 30 || r.y >= this.height) {
+        this.recordFlux('water', 'rainEdgeLoss', r.water, 'out');
         this.rain.splice(i, 1);
         continue;
       }
@@ -919,11 +1243,18 @@ export class TerrariumEngine {
   }
 
   private handleRainImpact(gx: number, sy: number, r: RainDrop): void {
-    this.surfaceWater[gx] = Math.min(36, this.surfaceWater[gx] + r.water * 0.42);
-    if (sy < 0 || sy >= this.height) return;
-
+    // Conserving partition of the drop: part infiltrates the surface cell,
+    // the rest (plus any infiltration overflow) becomes surface water, and
+    // surface overflow above the depth cap is accounted runoff.
+    if (sy < 0 || sy >= this.height) {
+      this.recordFlux('water', 'runoff', r.water, 'out');
+      return;
+    }
     const i = this.idx(gx, sy);
-    this.moisture[i] = clamp(this.moisture[i] + 0.14, 0, 1);
+    const infiltrate = r.water * 0.58;
+    const overflow = this.addToField(this.moisture, i, infiltrate);
+    const runoff = this.addSurfaceWater(gx, r.water - infiltrate + overflow);
+    if (runoff > 0) this.recordFlux('water', 'runoff', runoff, 'out');
     const compFactor = this.params.compactionRate / 100;
     if (this.material[i] !== Material.Bedrock && this.rootStabilization[gx] < 0.35) {
       this.compaction[i] = clamp(this.compaction[i] + 0.012 * compFactor, 0, 1);
@@ -957,6 +1288,7 @@ export class TerrariumEngine {
         const mat = this.material[i] as Material;
         const org = this.organic[i];
         const min = this.nutrients[i];
+        const wet = this.moisture[i];
         this.material[i] = Material.Air;
         this.moisture[i] = 0;
         this.organic[i] = 0;
@@ -980,9 +1312,20 @@ export class TerrariumEngine {
           material: mat,
           organic: org,
           mineral: min,
+          water: wet,
         });
+        this.recordFlux('carbon', 'erosion', org, 'internal');
+        this.recordFlux('nutrients', 'erosion', min, 'internal');
+        this.recordFlux('water', 'erosion', wet, 'internal');
       }
     }
+  }
+
+  /** Account a particle leaving the tracked pools without depositing. */
+  private exportParticle(p: SplashParticle): void {
+    if ((p.water ?? 0) > 0) this.recordFlux('water', 'particleExport', p.water ?? 0, 'out');
+    if ((p.organic ?? 0) > 0) this.recordFlux('carbon', 'particleExport', p.organic ?? 0, 'out');
+    if ((p.mineral ?? 0) > 0) this.recordFlux('nutrients', 'particleExport', p.mineral ?? 0, 'out');
   }
 
   private updateSplashes(dt: number): void {
@@ -991,6 +1334,7 @@ export class TerrariumEngine {
       const p = this.splashes[i];
       p.life += dt;
       if (p.life >= p.maxLife) {
+        this.exportParticle(p);
         this.splashes.splice(i, 1);
         continue;
       }
@@ -1013,30 +1357,34 @@ export class TerrariumEngine {
           p.x = clamp(p.x, 0.5, this.width - 0.5);
           p.vx *= -0.3;
         } else {
+          this.exportParticle(p);
           this.splashes.splice(i, 1);
           continue;
         }
       }
       if (p.y >= this.height) {
+        this.exportParticle(p);
         this.splashes.splice(i, 1);
         continue;
       }
       if (p.kind !== 'water') {
         const gx = clamp(Math.floor(p.x), 0, this.width - 1);
         if (p.y >= this.surfaceY[gx] - 0.2) {
-          this.depositParticle(
+          const deposited = this.depositParticle(
             gx,
             p.kind === 'sediment' ? (p.material ?? Material.Sand) : Material.Litter,
-            p.organic ?? (p.kind === 'sediment' ? 0.08 : 0.92),
-            p.mineral ?? (p.kind === 'sediment' ? 0.34 : 0.42),
+            p.organic ?? 0,
+            p.mineral ?? 0,
+            p.water ?? 0,
           );
+          if (!deposited) this.exportParticle(p);
           this.splashes.splice(i, 1);
         }
       }
     }
   }
 
-  private depositParticle(gx: number, mat: Material, organic: number, mineral: number): void {
+  private depositParticle(gx: number, mat: Material, organic: number, mineral: number, water = 0): boolean {
     let tx = gx;
     const reposeMax = Math.round(1 + (this.params.angleOfRepose / 100) * 3);
     const maxDrop = mat === Material.Sand ? reposeMax : reposeMax + 1;
@@ -1052,13 +1400,25 @@ export class TerrariumEngine {
     }
 
     const ty = this.surfaceY[tx] - 1;
-    if (ty < 60 || ty >= this.height) return;
+    if (ty < 60 || ty >= this.height) return false;
 
     const i = this.idx(tx, ty);
     this.material[i] = mat;
-    this.moisture[i] = this.surfaceWater[tx] > 0.15 ? 0.85 : 0.22;
-    this.organic[i] = clamp(organic, 0, 1);
-    this.nutrients[i] = clamp(mineral, 0, 1);
+    // The particle's carried stocks become the new cell's stocks. Sediment
+    // landing in standing water also soaks up surface water (a transfer,
+    // not creation). Anything above a field cap is accounted overflow.
+    let carriedWater = water;
+    if (this.surfaceWater[tx] > 0.15 && carriedWater < 0.85) {
+      const soak = Math.min(this.surfaceWater[tx], 0.85 - carriedWater);
+      this.surfaceWater[tx] -= soak;
+      carriedWater += soak;
+    }
+    const waterOverflow = this.addToField(this.moisture, i, carriedWater);
+    const organicOverflow = this.addToField(this.organic, i, organic);
+    const nutrientOverflow = this.addToField(this.nutrients, i, mineral);
+    if (waterOverflow > 0) this.recordFlux('water', 'clampOverflow', waterOverflow, 'out');
+    if (organicOverflow > 0) this.recordFlux('carbon', 'clampOverflow', organicOverflow, 'out');
+    if (nutrientOverflow > 0) this.recordFlux('nutrients', 'clampOverflow', nutrientOverflow, 'out');
     this.compaction[i] = mat === Material.Litter ? 0.05 : 0.22;
     this.phField[i] = mat === Material.Litter ? 5.6 : this.params.targetPh / 10;
     this.oxygenField[i] = mat === Material.Litter ? 0.95 : 0.72;
@@ -1066,6 +1426,7 @@ export class TerrariumEngine {
     this.surfaceY[tx] = ty;
     this.solidCells++;
     this.soilDirty = true;
+    return true;
   }
 
   private updateSpores(dt: number): void {
@@ -1113,167 +1474,292 @@ export class TerrariumEngine {
   private updateHydrology(dt: number): void {
     const W = this.width;
     const H = this.height;
+    const material = this.material;
+    const moisture = this.moisture;
+    const nutrients = this.nutrients;
+    const compaction = this.compaction;
+    const burrowField = this.burrowField;
+    const surfaceY = this.surfaceY;
+    const surfaceWater = this.surfaceWater;
     const tempMul = 0.4 + (this.params.temperature / 100) * 1.3;
     const evap = (this.params.evaporation / 100) * (0.012 + (this.params.sunlight / 100) * 0.025) * tempMul * dt;
     const infilMul = 0.3 + (this.params.infiltrationRate / 100) * 1.5;
     const drainMul = (this.params.drainageRate / 100) * 0.08 * dt;
     const leachMul = (this.params.nutrientLeaching / 100) * 0.25;
+    const cloudMul = this.params.cloudCover > 70 ? 0.55 : 1;
+    // Aggregated ledger totals for this tick (recording per cell would be
+    // needlessly slow and the totals are what the budget needs).
+    let evaporationOut = 0;
+    let edgeRunoffOut = 0;
+    let drainageOut = 0;
+    let leachingOut = 0;
+    let runoffOut = 0;
+    let leachingInternal = 0;
 
-    // 1. Shallow surface water equalization (4 passes for smooth pond levels on 320px width!)
+    // 1. Shallow surface water equalization (conserving transfers)
     for (let pass = 0; pass < 4; pass++) {
       const forward = pass % 2 === 0;
       for (let k = 0; k < W - 1; k++) {
         const x = forward ? k : W - 2 - k;
-        const h1 = this.surfaceY[x] - this.surfaceWater[x];
-        const h2 = this.surfaceY[x + 1] - this.surfaceWater[x + 1];
+        const h1 = surfaceY[x] - surfaceWater[x];
+        const h2 = surfaceY[x + 1] - surfaceWater[x + 1];
         const diff = h2 - h1;
-        if (diff > 0.05 && this.surfaceWater[x] > 0.001) {
-          const flow = Math.min(this.surfaceWater[x] * 0.45, diff * 0.32);
-          this.surfaceWater[x] -= flow;
-          this.surfaceWater[x + 1] += flow;
-        } else if (diff < -0.05 && this.surfaceWater[x + 1] > 0.001) {
-          const flow = Math.min(this.surfaceWater[x + 1] * 0.45, -diff * 0.32);
-          this.surfaceWater[x + 1] -= flow;
-          this.surfaceWater[x] += flow;
+        if (diff > 0.05 && surfaceWater[x] > 0.001) {
+          const flow = Math.min(surfaceWater[x] * 0.45, diff * 0.32);
+          surfaceWater[x] -= flow;
+          surfaceWater[x + 1] += flow;
+        } else if (diff < -0.05 && surfaceWater[x + 1] > 0.001) {
+          const flow = Math.min(surfaceWater[x + 1] * 0.45, -diff * 0.32);
+          surfaceWater[x + 1] -= flow;
+          surfaceWater[x] += flow;
         }
       }
     }
 
-    // 2. Surface infiltration & evaporation
+    // 2. Surface infiltration, evaporation, edge runoff and soil evaporation
+    let minSurfaceY = H;
     for (let x = 0; x < W; x++) {
-      let sw = this.surfaceWater[x];
+      let sw = surfaceWater[x];
+      const sy = surfaceY[x];
+      if (sy < minSurfaceY) minSurfaceY = sy;
       if (sw > 0) {
-        if (x === 0 || x === W - 1) sw *= 0.88;
-        const sy = this.surfaceY[x];
-        if (sy < H) {
-          const ti = this.idx(x, sy);
-          const mat = this.material[ti];
-          const perm =
-            (mat === Material.Sand ? 0.42 : mat === Material.Litter ? 0.48 : mat === Material.Loam ? 0.28 : mat === Material.Clay ? 0.09 : 0.02) *
-            infilMul *
-            (1 + this.burrowField[ti] * 0.65);
-          const absorb = Math.min(sw, (1 - this.moisture[ti]) * perm * dt * 2.2);
-          this.moisture[ti] = clamp(this.moisture[ti] + absorb, 0, 1);
-          sw -= absorb * 0.55;
+        if (x === 0 || x === W - 1) {
+          const edgeLoss = sw * 0.12;
+          sw -= edgeLoss;
+          edgeRunoffOut += edgeLoss;
         }
-        sw = Math.max(0, sw - evap * (this.params.cloudCover > 70 ? 0.55 : 1));
-        this.surfaceWater[x] = sw;
+        if (sy < H) {
+          const ti = sy * W + x;
+          const perm = SURFACE_PERM[material[ti]] * infilMul * (1 + burrowField[ti] * 0.65);
+          // Transfer, limited by both surface supply and soil pore space.
+          const absorb = Math.min(sw, (1 - moisture[ti]) * perm * dt * 2.2, 1 - moisture[ti]);
+          moisture[ti] += absorb;
+          sw -= absorb;
+        }
+        const evaporated = Math.min(sw, evap * cloudMul);
+        sw -= evaporated;
+        evaporationOut += evaporated;
+        surfaceWater[x] = sw;
+      } else if (sy < H) {
+        // Bare soil dries from the surface cell: this is what makes a
+        // no-rain world actually drought-stress its plants.
+        const ti = sy * W + x;
+        if (material[ti] !== Material.Air) {
+          const soilEvap = Math.min(
+            moisture[ti],
+            evap * 0.22 * cloudMul * (0.35 + moisture[ti]),
+          );
+          moisture[ti] -= soilEvap;
+          evaporationOut += soilEvap;
+        }
       }
     }
 
-    // 3. Staggered subsurface percolation (processes half the vertical slices per tick for silky 60fps!)
+    // 3. Staggered subsurface percolation (half the rows per tick).
+    // No solid cell sits above its column's surfaceY (preset load, snapshot
+    // restore and excavate recompute surface heights; erosion/deposition
+    // move surfaceY with the cell they remove/add), so rows above the
+    // highest surface are all Air and the scan can stop there. The row
+    // parity sequence from the bottom is unchanged.
     let dirty = false;
     const stride = 2;
     const offset = this.hydroRowCursor % stride;
     this.hydroRowCursor++;
+    const topRow = Math.max(74, minSurfaceY);
 
-    for (let y = H - 2 - offset; y >= 74; y -= stride) {
+    for (let y = H - 2 - offset; y >= topRow; y -= stride) {
+      const rowBase = y * W;
+      const belowBase = rowBase + W;
       for (let x = 0; x < W; x++) {
-        const i = y * W + x;
-        const mat = this.material[i];
+        const i = rowBase + x;
+        const mat = material[i];
         if (mat === Material.Air) continue;
-        const m = this.moisture[i];
+        const m = moisture[i];
         if (m < 0.04) continue;
 
-        const bi = (y + 1) * W + x;
-        const bmat = this.material[bi];
-        if (bmat !== Material.Air && bmat !== Material.Bedrock) {
-          const basePerm = mat === Material.Sand ? 0.5 : mat === Material.Loam ? 0.26 : mat === Material.Litter ? 0.34 : 0.09;
-          const perm = basePerm * infilMul * (1 - this.compaction[i] * 0.45 + this.burrowField[i] * 0.6);
-          const bm = this.moisture[bi];
+        const bi = belowBase + x;
+        const bmat = material[bi];
+        if (bmat !== Material.Air && bmat !== Material.Bedrock && mat !== Material.Bedrock) {
+          const perm = PERCOLATION_PERM[mat] * infilMul * (1 - compaction[i] * 0.45 + burrowField[i] * 0.6);
+          const bm = moisture[bi];
           if (m > bm + 0.02) {
-            const move = Math.min((m - bm) * 0.35, perm * dt * 1.4);
-            this.moisture[i] -= move;
-            this.moisture[bi] += move;
-            const nMove = move * this.nutrients[i] * leachMul;
-            this.nutrients[i] -= nMove;
-            this.nutrients[bi] = clamp(this.nutrients[bi] + nMove, 0, 1);
+            const move = Math.min((m - bm) * 0.35, perm * dt * 1.4, 1 - bm, m);
+            if (move > 0) {
+              moisture[i] -= move;
+              moisture[bi] += move;
+              // Leached nutrients move with the water, limited by the
+              // receiving cell's capacity; the rest stays put.
+              const nMove = Math.min(move * nutrients[i] * leachMul, nutrients[i], 1 - nutrients[bi]);
+              if (nMove > 0) {
+                nutrients[i] -= nMove;
+                nutrients[bi] += nMove;
+                leachingInternal += nMove;
+              }
+              dirty = true;
+            }
+          }
+        } else if (bmat === Material.Bedrock && m > (mat === Material.Bedrock ? 0.3 : 0.65)) {
+          // Drainage out of the profile over bedrock, carrying nutrients.
+          const drained = Math.min(drainMul, Math.max(0, m - 0.1));
+          if (drained > 0) {
+            moisture[i] -= drained;
+            drainageOut += drained;
+            const nDrained = Math.min(nutrients[i], drained * nutrients[i] * leachMul * 2);
+            if (nDrained > 0) {
+              nutrients[i] -= nDrained;
+              leachingOut += nDrained;
+            }
             dirty = true;
           }
-        } else if (bmat === Material.Bedrock && m > 0.65) {
-          this.moisture[i] = Math.max(0.1, this.moisture[i] - drainMul);
         }
 
-        if (x < W - 1) {
+        if (x < W - 1 && mat !== Material.Bedrock) {
           const ri = i + 1;
-          if (this.material[ri] !== Material.Air && this.material[ri] !== Material.Bedrock) {
-            const diff = m - this.moisture[ri];
+          if (material[ri] !== Material.Air && material[ri] !== Material.Bedrock) {
+            const diff = moisture[i] - moisture[ri];
             if (Math.abs(diff) > 0.06) {
-              const flow = diff * 0.22 * dt;
-              this.moisture[i] -= flow;
-              this.moisture[ri] += flow;
-              dirty = true;
+              let flow = diff * 0.22 * dt;
+              // Limit by source stock and destination pore space either way.
+              flow = flow > 0
+                ? Math.min(flow, moisture[i], 1 - moisture[ri])
+                : -Math.min(-flow, moisture[ri], 1 - moisture[i]);
+              if (flow !== 0) {
+                moisture[i] -= flow;
+                moisture[ri] += flow;
+                dirty = true;
+              }
             }
           }
         }
 
-        // Saturation excess back to surface water pool
-        if (y === this.surfaceY[x] && this.moisture[i] > 0.94 && mat !== Material.Bedrock) {
-          const excess = (this.moisture[i] - 0.94) * 0.5;
-          this.moisture[i] -= excess;
-          this.surfaceWater[x] = Math.min(36, this.surfaceWater[x] + excess * 1.2);
+        // Saturation excess back to the surface pool; overflow is runoff.
+        if (y === surfaceY[x] && moisture[i] > 0.94 && mat !== Material.Bedrock) {
+          const excess = (moisture[i] - 0.94) * 0.5;
+          moisture[i] -= excess;
+          runoffOut += this.addSurfaceWater(x, excess);
         }
       }
     }
 
+    if (evaporationOut > 0) this.recordFluxKey('water.evaporation', 'water', evaporationOut, 'out');
+    if (edgeRunoffOut > 0) this.recordFluxKey('water.edgeRunoff', 'water', edgeRunoffOut, 'out');
+    if (drainageOut > 0) this.recordFluxKey('water.drainage', 'water', drainageOut, 'out');
+    if (runoffOut > 0) this.recordFluxKey('water.runoff', 'water', runoffOut, 'out');
+    if (leachingOut > 0) this.recordFluxKey('nutrients.leaching', 'nutrients', leachingOut, 'out');
+    if (leachingInternal > 0) this.recordFluxKey('nutrients.leachingDownProfile', 'nutrients', leachingInternal, 'internal');
     if (dirty) this.soilDirty = true;
   }
 
   private updateBiogeochemistry(dt: number): void {
     const W = this.width;
     const H = this.height;
+    const material = this.material;
+    const moisture = this.moisture;
+    const organic = this.organic;
+    const nutrients = this.nutrients;
+    const compaction = this.compaction;
+    const phField = this.phField;
+    const oxygenField = this.oxygenField;
+    const myceliumField = this.myceliumField;
+    const burrowField = this.burrowField;
+    const surfaceY = this.surfaceY;
     const humusMul = 0.2 + (this.params.humusDecay / 100) * 1.6;
     const weatherMul = (this.params.mineralWeathering / 100) * 0.015;
     const targetPh = this.params.targetPh / 10;
     const oxyTarget = this.params.oxygenation / 100;
     const decompMul = 0.2 + (this.params.decompositionRate / 100) * 1.6;
     const mycMul = this.params.myceliumActivity / 100;
+    const oxyLerp = dt * 0.4;
+    const phLerp = dt * 0.12;
     let changed = false;
+    let weatheringIn = 0;
+    let decompositionCarbonOut = 0;
+    let mineralisationIn = 0;
+    let humusTransfer = 0;
 
-    // Sample every other row for crisp performance on 320x340
+    // Sample every other row for crisp performance on 320x340. Rows above
+    // the highest surface are all Air (see updateHydrology), so start at
+    // the first sampled row that can hold soil, keeping the row parity.
     const offset = this.hydroRowCursor % 2;
-    for (let y = Math.floor(H * 0.34) + offset; y < H - 4; y += 2) {
+    let minSurfaceY = H;
+    for (let x = 0; x < W; x++) if (surfaceY[x] < minSurfaceY) minSurfaceY = surfaceY[x];
+    let startY = Math.floor(H * 0.34) + offset;
+    if (startY < minSurfaceY) {
+      const diff = minSurfaceY - startY;
+      startY += diff + (diff % 2);
+    }
+    for (let y = startY; y < H - 4; y += 2) {
+      const rowBase = y * W;
       for (let x = 0; x < W; x++) {
-        const i = y * W + x;
-        const mat = this.material[i];
+        const i = rowBase + x;
+        const mat = material[i];
         if (mat === Material.Air || mat === Material.Bedrock) continue;
 
-        const m = this.moisture[i];
-        const myc = this.myceliumField[i];
-        const org = this.organic[i];
+        const m = moisture[i];
+        const myc = myceliumField[i];
+        const org = organic[i];
 
         // Soil aeration & oxygenation driven by porosity, burrows, and user parameter
-        const depthNorm = Math.min(1, Math.max(0, y - this.surfaceY[x]) / 45);
-        const eqOxy = clamp((1 - depthNorm * 0.72) * oxyTarget * (1 - this.compaction[i] * 0.55) + this.burrowField[i] * 0.4, 0.05, 1);
-        this.oxygenField[i] = lerp(this.oxygenField[i], eqOxy, dt * 0.4);
+        const depthNorm = Math.min(1, Math.max(0, y - surfaceY[x]) / 45);
+        const eqOxyRaw = (1 - depthNorm * 0.72) * oxyTarget * (1 - compaction[i] * 0.55) + burrowField[i] * 0.4;
+        const eqOxy = eqOxyRaw < 0.05 ? 0.05 : eqOxyRaw > 1 ? 1 : eqOxyRaw;
+        oxygenField[i] = oxygenField[i] + (eqOxy - oxygenField[i]) * oxyLerp;
 
         // Slow pH drift toward target pH (shifted slightly acidic by humus & hyphae)
-        const localPhGoal = clamp(targetPh - org * 0.65 - myc * 0.25 + (mat === Material.Clay ? 0.35 : 0), 4.0, 8.5);
-        this.phField[i] = lerp(this.phField[i], localPhGoal, dt * 0.12);
+        const localPhRaw = targetPh - org * 0.65 - myc * 0.25 + (mat === Material.Clay ? 0.35 : 0);
+        const localPhGoal = localPhRaw < 4.0 ? 4.0 : localPhRaw > 8.5 ? 8.5 : localPhRaw;
+        phField[i] = phField[i] + (localPhGoal - phField[i]) * phLerp;
 
-        if ((mat === Material.Clay || mat === Material.Sand) && m > 0.2 && this.nutrients[i] < 0.45) {
-          this.nutrients[i] = clamp(this.nutrients[i] + weatherMul * m * dt, 0, 1);
+        if ((mat === Material.Clay || mat === Material.Sand) && m > 0.2 && nutrients[i] < 0.45) {
+          // Mineral weathering: an accounted nutrient input, scaled so the
+          // whole profile does not saturate in minutes. (addToField inlined)
+          const wanted = weatherMul * m * dt * 0.012;
+          const added = Math.min(Math.max(0, 1 - nutrients[i]), wanted);
+          nutrients[i] += added;
+          weatheringIn += wanted - (wanted - added);
         }
 
-        if (org > 0.1 && m > 0.16) {
-          const decomp = (0.008 * humusMul + myc * 0.06 * decompMul * mycMul) * m * (0.4 + this.oxygenField[i] * 0.8) * dt;
-          if (decomp > 0.001) {
-            this.nutrients[i] = clamp(this.nutrients[i] + decomp * 0.9, 0, 1);
-            if (mat === Material.Litter && myc > 0.2 && this.rng.ecology.next() < decomp * 1.4) {
-              this.material[i] = Material.Loam;
-              this.compaction[i] = 0.16;
-              this.organic[i] = 0.92;
+        if (org > 0.04 && m > 0.16) {
+          // Decomposition consumes organic carbon: most is respired as CO2,
+          // and a stoichiometric fraction of the decomposed matter releases
+          // plant-available nutrients. The rate scale keeps soil carbon
+          // turnover on a ~1000 sim-second timescale rather than minutes.
+          const rate =
+            (0.008 * humusMul + myc * 0.06 * decompMul * mycMul) * m * (0.4 + oxygenField[i] * 0.8);
+          const decomposed = Math.min(org, rate * dt * 0.006);
+          if (decomposed > 0) {
+            organic[i] -= decomposed;
+            decompositionCarbonOut += decomposed;
+            const nutrientYield = decomposed * 0.55;
+            const nutrientAdded = Math.min(Math.max(0, 1 - nutrients[i]), nutrientYield);
+            nutrients[i] += nutrientAdded;
+            mineralisationIn += nutrientYield - (nutrientYield - nutrientAdded);
+            const orgNow = organic[i];
+            if (mat === Material.Litter && myc > 0.2 && orgNow < 0.62 && this.rng.ecology.next() < 0.02 * dt * decompMul) {
+              // Humified litter becomes loam, keeping whatever carbon remains.
+              material[i] = Material.Loam;
+              compaction[i] = 0.16;
               changed = true;
             }
-            if ((mat === Material.Sand || mat === Material.Clay) && org > 0.45 && myc > 0.2 && this.rng.ecology.next() < 0.06 * dt) {
-              this.material[i] = Material.Loam;
+            if ((mat === Material.Sand || mat === Material.Clay) && orgNow > 0.45 && myc > 0.2 && this.rng.ecology.next() < 0.06 * dt) {
+              material[i] = Material.Loam;
               changed = true;
             }
+            // Dissolved organic matter illuviates downward as a transfer.
             const below = i + W;
-            if (y < H - 5 && this.material[below] !== Material.Air && this.material[below] !== Material.Bedrock) {
-              if (this.organic[below] < org - 0.08) {
-                this.organic[below] = clamp(this.organic[below] + Math.min(0.03 * dt * (0.4 + m), org * 0.15), 0, 1);
-                changed = true;
+            if (y < H - 5 && material[below] !== Material.Air && material[below] !== Material.Bedrock) {
+              if (organic[below] < orgNow - 0.08) {
+                const move = Math.min(
+                  0.0006 * dt * (0.4 + m),
+                  organic[i] * 0.05,
+                  1 - organic[below],
+                );
+                if (move > 0) {
+                  organic[i] -= move;
+                  organic[below] += move;
+                  humusTransfer += move;
+                  changed = true;
+                }
               }
             }
           }
@@ -1281,15 +1767,29 @@ export class TerrariumEngine {
       }
     }
 
-    // Recompute column root stabilization across all flora
-    this.rootStabilization.fill(0);
+    if (weatheringIn > 0) this.recordFluxKey('nutrients.mineralWeathering', 'nutrients', weatheringIn, 'in');
+    if (decompositionCarbonOut > 0) {
+      this.recordFluxKey('carbon.decompositionRespired', 'carbon', decompositionCarbonOut * 0.7, 'out');
+      this.recordFluxKey('carbon.decompositionMineralised', 'carbon', decompositionCarbonOut * 0.3, 'out');
+    }
+    if (mineralisationIn > 0) this.recordFluxKey('nutrients.decomposition', 'nutrients', mineralisationIn, 'in');
+    if (humusTransfer > 0) this.recordFluxKey('carbon.illuviation', 'carbon', humusTransfer, 'internal');
+
+    // Recompute column root stabilization across all flora (bigger trees
+    // stabilise a wider span, scaled by their biomass/maturity)
+    const rootStabilization = this.rootStabilization;
+    rootStabilization.fill(0);
     for (const p of this.plants) {
-      const span = TREE_SPECIES.includes(p.species) ? 22 : p.species === 'shrub' || p.species === 'bush' ? 14 : 9;
-      const strength = p.species === 'moss' || p.species === 'grass' ? 0.85 : TREE_SPECIES.includes(p.species) ? 0.72 : 0.48;
+      const isTree = TREE_SPECIES_SET.has(p.species);
+      const span = isTree ? 30 : p.species === 'shrub' || p.species === 'bush' ? 16 : 9;
+      const strength = p.species === 'moss' || p.species === 'grass' ? 0.85 : isTree ? 0.78 : 0.48;
+      const maturityFactor = 0.35 + p.maturity * 0.65;
+      const healthFactor = 0.4 + p.health * 0.6;
       const cx = Math.round(p.baseX);
       for (let x = Math.max(0, cx - span); x <= Math.min(W - 1, cx + span); x++) {
         const falloff = 1 - Math.abs(x - cx) / (span + 1);
-        this.rootStabilization[x] = clamp(this.rootStabilization[x] + falloff * strength * (0.35 + p.maturity * 0.65), 0, 1);
+        const total = rootStabilization[x] + falloff * strength * maturityFactor * healthFactor;
+        rootStabilization[x] = total < 0 ? 0 : total > 1 ? 1 : total;
       }
     }
 
@@ -1354,6 +1854,7 @@ export class TerrariumEngine {
 
   private addHyphaNode(node: HyphaNode): void {
     this.hyphae.push(node);
+    if (node.dockedPlantId !== null) this.dockedHyphaCount++;
     this.hyphaMap.set(node.id, node);
     if (node.parentId !== null) {
       let arr = this.hyphaChildren.get(node.parentId);
@@ -1373,8 +1874,9 @@ export class TerrariumEngine {
     this.updateMyceliumField();
 
     // Common mycorrhizal network nutrient equalization between linked plants
-    const colonyMembers = new Map<number, Set<number>>();
-    for (const h of this.hyphae) {
+    // (skipped entirely when no hypha is docked, the usual capped state)
+    const colonyMembers = this.dockedHyphaCount > 0 ? new Map<number, Set<number>>() : null;
+    if (colonyMembers) for (const h of this.hyphae) {
       if (h.dockedPlantId !== null) {
         let set = colonyMembers.get(h.colonyId);
         if (!set) {
@@ -1384,7 +1886,7 @@ export class TerrariumEngine {
         set.add(h.dockedPlantId);
       }
     }
-    if (colonyMembers.size > 0) {
+    if (colonyMembers && colonyMembers.size > 0) {
       const plantById = new Map(this.plants.map((p) => [p.id, p]));
       for (const memberIds of colonyMembers.values()) {
         if (memberIds.size < 2) continue;
@@ -1398,10 +1900,17 @@ export class TerrariumEngine {
           }
         }
         if (group.length >= 2) {
+          // Move every member the same fraction toward the mean: the group
+          // total is preserved exactly, so this is a conserving transfer.
           const avg = total / group.length;
+          const frac = Math.min(1, 0.25 * act * dt);
+          let moved = 0;
           for (const p of group) {
-            p.nutrientBuffer = clamp(p.nutrientBuffer + (avg - p.nutrientBuffer) * 0.25 * act * dt, 0, 1.5);
+            const delta = (avg - p.nutrientBuffer) * frac;
+            p.nutrientBuffer += delta;
+            if (delta > 0) moved += delta;
           }
+          if (moved > 0) this.recordFlux('nutrients', 'mycorrhizalSharing', moved, 'internal');
         }
       }
     }
@@ -1449,11 +1958,11 @@ export class TerrariumEngine {
         }
       }
       if (m.age > 140 || m.maturity <= 0.02) {
-        this.organic[this.idx(gx, Math.min(this.height - 1, this.surfaceY[gx]))] = clamp(
-          this.organic[this.idx(gx, Math.min(this.height - 1, this.surfaceY[gx]))] + 0.16,
-          0,
-          1,
-        );
+        // The fruiting body's carbon returns to the soil surface cell.
+        const ci = this.idx(gx, Math.min(this.height - 1, this.surfaceY[gx]));
+        const overflow = this.addToField(this.organic, ci, MUSHROOM_CARBON);
+        if (overflow > 0) this.recordFlux('carbon', 'clampOverflow', overflow, 'out');
+        this.recordFlux('carbon', 'mushroomReturn', MUSHROOM_CARBON - overflow, 'internal');
         this.mushrooms.splice(i, 1);
       }
     }
@@ -1488,6 +1997,18 @@ export class TerrariumEngine {
     variant: MushroomVariant,
     initialMaturity: number,
   ): void {
+    if (this.ledgerActive) {
+      // Fruiting is built from soil organic carbon; any shortfall (thin
+      // soil) is an accounted fungal import rather than free carbon.
+      const gx = clamp(Math.floor(x), 0, this.width - 1);
+      const ci = this.idx(gx, clamp(Math.floor(Math.max(y, this.surfaceY[gx])), 0, this.height - 1));
+      const taken = Math.min(this.organic[ci], MUSHROOM_CARBON);
+      this.organic[ci] -= taken;
+      this.recordFlux('carbon', 'mushroomGrowth', taken, 'internal');
+      if (taken < MUSHROOM_CARBON) {
+        this.recordFlux('carbon', 'fungalImport', MUSHROOM_CARBON - taken, 'in');
+      }
+    }
     this.mushrooms.push({
       id: this.nextMushroomId++,
       x,
@@ -1602,7 +2123,14 @@ export class TerrariumEngine {
             newNode.dockedPlantId = p.id;
             newNode.phase = 'Mycorrhizal';
             newNode.energy = Math.min(1.2, newNode.energy + 0.35);
-            p.nutrientBuffer = Math.min(1.5, p.nutrientBuffer + 0.06);
+            // First nutrient delivery on docking is transferred from the
+            // soil cell the hypha occupies, not created.
+            const delivery = Math.min(0.06, this.nutrients[ci], Math.max(0, 1.5 - p.nutrientBuffer));
+            if (delivery > 0) {
+              this.nutrients[ci] -= delivery;
+              p.nutrientBuffer += delivery;
+              this.recordFlux('nutrients', 'mycorrhizalDelivery', delivery, 'internal');
+            }
             break;
           }
         }
@@ -1639,21 +2167,49 @@ export class TerrariumEngine {
   }
 
   private updateMyceliumField(): void {
-    for (let i = 0; i < this.size; i++) {
-      this.myceliumField[i] *= 0.86;
+    const field = this.myceliumField;
+    // Decay only cells that have ever been stamped/restored non-zero;
+    // every other cell is exactly 0 and 0 * 0.86 === 0.
+    const active = this.myceliumActiveCells;
+    const mark = this.myceliumActiveMark;
+    for (let k = 0; k < this.myceliumActiveCount; k++) {
+      field[active[k]] *= 0.86;
     }
     const W = this.width;
     const H = this.height;
     for (const h of this.hyphae) {
       const cx = Math.floor(h.x);
       const cy = Math.floor(h.y);
-      for (let dy = -3; dy <= 3; dy += 2) {
-        for (let dx = -3; dx <= 3; dx += 2) {
-          const x = cx + dx;
-          const y = cy + dy;
-          if (x < 0 || x >= W || y < 0 || y >= H) continue;
-          const idx = y * W + x;
-          this.myceliumField[idx] = Math.min(1, this.myceliumField[idx] + (h.dockedPlantId ? 0.55 : 0.36));
+      const amount = h.dockedPlantId ? 0.55 : 0.36;
+      // Interior hyphae (the overwhelming majority) stamp the same 4x4
+      // sparse footprint without per-cell bounds checks; stamp order and
+      // arithmetic are unchanged either way.
+      if (cx >= 3 && cx < W - 3 && cy >= 3 && cy < H - 3) {
+        const base = cy * W + cx;
+        for (let dy = -3; dy <= 3; dy += 2) {
+          const row = base + dy * W;
+          for (let dx = -3; dx <= 3; dx += 2) {
+            const idx = row + dx;
+            if (!mark[idx]) {
+              mark[idx] = 1;
+              active[this.myceliumActiveCount++] = idx;
+            }
+            field[idx] = Math.min(1, field[idx] + amount);
+          }
+        }
+      } else {
+        for (let dy = -3; dy <= 3; dy += 2) {
+          for (let dx = -3; dx <= 3; dx += 2) {
+            const x = cx + dx;
+            const y = cy + dy;
+            if (x < 0 || x >= W || y < 0 || y >= H) continue;
+            const idx = y * W + x;
+            if (!mark[idx]) {
+              mark[idx] = 1;
+              active[this.myceliumActiveCount++] = idx;
+            }
+            field[idx] = Math.min(1, field[idx] + amount);
+          }
         }
       }
     }
@@ -1710,7 +2266,7 @@ export class TerrariumEngine {
   }
 
   spawnWormSpecies(gx: number, gy: number, species: WormSpecies, stage: WormStage = 'Adult'): void {
-    if (this.worms.length >= 42) return;
+    if (this.worms.length >= MAX_WORMS) return;
     const x = clamp(gx, 6, this.width - 7);
     const sy = this.surfaceY[Math.floor(x)];
     const y = clamp(Math.max(sy + 2, gy), sy + 2, this.height - 10);
@@ -2034,16 +2590,26 @@ export class TerrariumEngine {
     }
 
     // 5. Pollinators seeking wildflowers AND blooming water lilies!
-    const blossoms: Array<{ plant: Plant; x: number; y: number }> = [];
+    // Blossom list in reused parallel scratch arrays (same order as the
+    // object list this replaces, so pollinator picks are unchanged).
+    const blossomPlantIds = this.blossomPlantIds;
+    const blossomX = this.blossomX;
+    const blossomY = this.blossomY;
+    blossomPlantIds.length = 0;
+    blossomX.length = 0;
+    blossomY.length = 0;
     for (const p of this.plants) {
       if (p.species === 'wildflower' || p.species === 'lily' || p.species === 'bush') {
         for (const n of p.nodes) {
           if (n.hasFlower && n.flowerGrowth > 0.5) {
-            blossoms.push({ plant: p, x: n.x + Math.cos(n.angle) * n.length, y: n.y + Math.sin(n.angle) * n.length });
+            blossomPlantIds.push(p.id);
+            blossomX.push(n.x + Math.cos(n.angle) * n.length);
+            blossomY.push(n.y + Math.sin(n.angle) * n.length);
           }
         }
       }
     }
+    const blossomCount = blossomPlantIds.length;
 
     for (const b of this.pollinators) {
       b.wingPhase += dt * (b.kind === 'bee' ? 38 : 11);
@@ -2068,11 +2634,11 @@ export class TerrariumEngine {
         }
         b.pollenCarry = Math.min(1, b.pollenCarry + 0.5);
         b.restTimer = b.kind === 'butterfly' ? 1.1 + this.rng.fauna.next() * 1.2 : 0.6 + this.rng.fauna.next() * 0.6;
-        if (blossoms.length > 0 && this.rng.fauna.next() < 0.78) {
-          const pick = blossoms[Math.floor(this.rng.fauna.next() * blossoms.length)];
-          b.targetPlantId = pick.plant.id;
-          b.targetX = pick.x;
-          b.targetY = pick.y - 1;
+        if (blossomCount > 0 && this.rng.fauna.next() < 0.78) {
+          const pick = Math.floor(this.rng.fauna.next() * blossomCount);
+          b.targetPlantId = blossomPlantIds[pick];
+          b.targetX = blossomX[pick];
+          b.targetY = blossomY[pick] - 1;
         } else {
           b.targetPlantId = null;
           b.targetX = 24 + this.rng.fauna.next() * (W - 48);
@@ -2091,7 +2657,7 @@ export class TerrariumEngine {
 
     // Dynamic pollinator population following slider (disabled in Empty World)
     if (this.preset !== 'empty') {
-      const targetPol = Math.round((this.params.pollinatorDensity / 100) * (blossoms.length > 0 ? 10 : 3));
+      const targetPol = Math.round((this.params.pollinatorDensity / 100) * (blossomCount > 0 ? 10 : 3));
       if (this.pollinators.length < targetPol && this.rng.fauna.next() < 0.15 * dt) {
         this.spawnPollinator(this.rng.fauna.next() * W, Math.floor(this.height * 0.34), this.rng.fauna.next() < 0.55 ? 'butterfly' : 'bee');
       } else if (this.pollinators.length > targetPol + 2 && this.rng.fauna.next() < 0.1 * dt) {
@@ -2102,7 +2668,7 @@ export class TerrariumEngine {
 
   // ---------------- 14-SPECIES PROCEDURAL FLORA ----------------
 
-  spawnPlant(x: number, species: PlantSpecies, initialGrowth = 0, customScale?: number): Plant | null {
+  spawnPlant(x: number, species: PlantSpecies, initialGrowth = 0, customScale?: number, source: 'external' | 'clone' = 'external'): Plant | null {
     if (this.plants.length >= MAX_PLANTS) return null;
     const gx = clamp(Math.floor(x), 4, this.width - 5);
     const sy = this.surfaceY[gx];
@@ -2135,13 +2701,13 @@ export class TerrariumEngine {
 
     const maxNodes =
       species === 'oak'
-        ? 78
+        ? 138
         : species === 'pine'
-          ? 68
+          ? 118
           : species === 'birch' || species === 'aspen'
-            ? 62
+            ? 108
             : species === 'willow'
-              ? 76
+              ? 132
               : species === 'shrub'
                 ? 36
                 : species === 'bush'
@@ -2169,7 +2735,7 @@ export class TerrariumEngine {
     if (species === 'vine') {
       let bestDist = 18;
       for (const other of this.plants) {
-        if (TREE_SPECIES.includes(other.species)) {
+        if (TREE_SPECIES_SET.has(other.species)) {
           const d = Math.abs(other.baseX - gx);
           if (d < bestDist) {
             bestDist = d;
@@ -2187,10 +2753,19 @@ export class TerrariumEngine {
       baseY: sy,
       scale,
       age: 0,
-      health: 0.88,
+      health: 0.92,
       energy: 0.55,
       waterBuffer: 0.65,
       nutrientBuffer: 0.6,
+      biomass: 0,
+      nutrientStore: 0,
+      lifespan: SPECIES_TRAITS[species].lifespan * (0.85 + this.rng.plants.next() * 0.3),
+      stress: 0,
+      stressWater: 0,
+      stressNutrient: 0,
+      stressLight: 0,
+      stressAge: 0,
+      stressExposure: { drought: 0, starvation: 0, senescence: 0 },
       mycorrhizalLinks: 0,
       maturity: 0,
       maxNodes,
@@ -2199,7 +2774,7 @@ export class TerrariumEngine {
       swayOffset: this.rng.plants.next() * Math.PI * 2,
       litterTimer: 7 + this.rng.plants.next() * 10,
       cloneTimer: 16 + this.rng.plants.next() * 18,
-      colonyId: CLONAL_SPECIES.includes(species) ? this.nextColonyId++ : undefined,
+      colonyId: CLONAL_SPECIES_SET.has(species) ? this.nextColonyId++ : undefined,
       climbTreeId,
       nodes: [],
       roots: [],
@@ -2207,7 +2782,7 @@ export class TerrariumEngine {
       nextRootId: 1,
     };
 
-    const isTree = TREE_SPECIES.includes(species);
+    const isTree = TREE_SPECIES_SET.has(species);
     const initLen =
       species === 'pine'
         ? 8.5 * scale
@@ -2269,10 +2844,30 @@ export class TerrariumEngine {
     this.plants.push(plant);
 
     if (initialGrowth > 0) {
-      const steps = Math.round(initialGrowth * 46);
+      // Trees get more fast-init steps so preset canopies start substantial
+      // despite their much larger node budgets; they then keep growing for
+      // a long time in the live simulation.
+      const steps = Math.round(initialGrowth * (isTree ? 84 : 46));
       for (let s = 0; s < steps; s++) {
         this.advancePlant(plant, 0.44, true);
       }
+    }
+    plant.maturity = clamp(plant.nodes.length / plant.maxNodes, 0, 1);
+    plant.stage = computeGrowthStage(species, plant.maturity, plant.age);
+    // Age and biomass consistent with how grown the plant starts. A seedling
+    // is a small carbon/nutrient reserve; a preset tree is already large.
+    plant.age = Math.max(plant.age, initialGrowth * plant.lifespan * 0.16);
+    const biomassFrac = 0.03 + 0.97 * Math.pow(Math.max(plant.maturity, initialGrowth * 0.72), 1.15);
+    const individual = scale / plantScaleFor(species);
+    plant.biomass = SPECIES_TRAITS[species].biomass * individual * individual * biomassFrac;
+    plant.nutrientStore = plant.biomass * 0.035;
+    if (this.ledgerActive && source === 'external') {
+      // Runtime planting/germination imports the plant's initial stocks.
+      // Clonal pups are re-accounted as a parent transfer by the caller.
+      this.recordFlux('carbon', 'plantingInput', plant.biomass, 'in');
+      this.recordFlux('biomass', 'plantingInput', plant.biomass, 'in');
+      this.recordFlux('nutrients', 'plantingInput', plant.nutrientBuffer + plant.nutrientStore, 'in');
+      this.recordFlux('water', 'plantingInput', plant.waterBuffer, 'in');
     }
     return plant;
   }
@@ -2317,56 +2912,357 @@ export class TerrariumEngine {
 
   private tryGerminate(x: number, species: PlantSpecies): void {
     if (this.plants.length >= MAX_PLANTS) return;
-    const minSpace = TREE_SPECIES.includes(species) ? 24 : species === 'shrub' || species === 'bush' ? 14 : 7;
+    const minSpace = TREE_SPECIES_SET.has(species) ? 30 : species === 'shrub' || species === 'bush' ? 14 : 7;
     for (const p of this.plants) {
       if (p.species === species && Math.abs(p.baseX - x) < minSpace) return;
-      if (TREE_SPECIES.includes(species) && TREE_SPECIES.includes(p.species) && Math.abs(p.baseX - x) < 20) return;
+      if (TREE_SPECIES_SET.has(species) && TREE_SPECIES_SET.has(p.species) && Math.abs(p.baseX - x) < 27) return;
     }
     this.spawnPlant(x, species, 0.04);
   }
 
   private updatePlants(dt: number): void {
+    // Canopy shade: larger, more mature neighbours shade smaller plants.
+    // O(n^2) with n <= 110 every plant tick is cheap and gives understory
+    // light stress / tree competition without a full light field.
+    const shade = new Map<number, number>();
+    const sorted = [...this.plants].sort((a, b) => a.baseX - b.baseX);
+    const scores = sorted.map((p) => Math.sqrt(Math.max(0.01, p.biomass)) * (0.35 + p.maturity));
+    for (let idx = 0; idx < sorted.length; idx++) {
+      const p = sorted[idx];
+      const ownScore = scores[idx];
+      let total = 0;
+      for (let j = idx - 1; j >= 0 && p.baseX - sorted[j].baseX <= 30; j--) {
+        if (scores[j] > ownScore * 1.25) {
+          total += (1 - (p.baseX - sorted[j].baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
+        }
+      }
+      for (let j = idx + 1; j < sorted.length && sorted[j].baseX - p.baseX <= 30; j++) {
+        if (scores[j] > ownScore * 1.25) {
+          total += (1 - (sorted[j].baseX - p.baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
+        }
+      }
+      shade.set(p.id, clamp(total, 0, 0.78));
+    }
+    const dead: Plant[] = [];
     for (const p of this.plants) {
-      this.advancePlant(p, dt, false);
+      this.advancePlant(p, dt, false, shade.get(p.id) ?? 0);
+      if (p.health <= 0.02 || p.age > p.lifespan * 1.3) dead.push(p);
+    }
+    for (const p of dead) this.killPlant(p);
+    if (dead.length > 0) {
+      const deadIds = new Set(dead.map((p) => p.id));
+      this.plants = this.plants.filter((p) => !deadIds.has(p.id));
+      this.soilDirty = true;
     }
   }
 
-  private advancePlant(p: Plant, dt: number, fastInit: boolean): void {
+  /**
+   * Remove a dead plant, returning its stocks to the soil: root carbon into
+   * the cells its roots occupied, shoot carbon as surface litter/organic
+   * matter around the base, tissue nutrients to the root zone, and stored
+   * water to soil moisture. References from hyphae, pollinators, bracket
+   * fungi, vines and clonal daughters are cleared so nothing dangles.
+   */
+  private killPlant(p: Plant): void {
+    const exposure = p.stressExposure;
+    const cause: DeathCause =
+      p.age > p.lifespan * 0.92 && exposure.senescence >= Math.max(exposure.drought, exposure.starvation) * 0.6
+        ? 'senescence'
+        : exposure.drought >= exposure.starvation
+          ? 'drought'
+          : 'starvation';
+    this.ledger.plantDeathsByCause[cause]++;
+
+    const distribute = (
+      field: Float32Array,
+      cells: number[],
+      amount: number,
+    ): number => {
+      // Returns the amount that could not be placed (field caps full).
+      let remaining = amount;
+      const unique = [...new Set(cells)];
+      for (let pass = 0; pass < 4 && remaining > 1e-9 && unique.length > 0; pass++) {
+        const share = remaining / unique.length;
+        for (const ci of unique) {
+          if (remaining <= 1e-9) break;
+          const overflow = this.addToField(field, ci, Math.min(share, remaining));
+          remaining -= Math.min(share, remaining) - overflow;
+        }
+      }
+      return remaining;
+    };
+
+    const rootCells = p.roots.map((r) =>
+      this.idx(clamp(Math.floor(r.x), 0, this.width - 1), clamp(Math.floor(r.y), 0, this.height - 1)),
+    );
+    const gx = clamp(Math.floor(p.baseX), 0, this.width - 1);
+    const radius = TREE_SPECIES_SET.has(p.species) ? 15 : 8;
+    const surfaceCells: number[] = [];
+    for (let x = Math.max(0, gx - radius); x <= Math.min(this.width - 1, gx + radius); x++) {
+      for (let dy = 0; dy < 4; dy++) {
+        const y = this.surfaceY[x] + dy;
+        if (y < this.height && this.material[this.idx(x, y)] !== Material.Air && this.material[this.idx(x, y)] !== Material.Bedrock) {
+          surfaceCells.push(this.idx(x, y));
+        }
+      }
+    }
+
+    const rootCarbon = p.biomass * 0.38;
+    const shootCarbon = p.biomass - rootCarbon;
+    let carbonOverflow = distribute(this.organic, rootCells.length ? rootCells : surfaceCells, rootCarbon);
+    carbonOverflow += distribute(this.organic, surfaceCells.length ? surfaceCells : rootCells, shootCarbon);
+    const carbonReturned = p.biomass - carbonOverflow;
+    this.recordFlux('biomass', 'deathReturn', p.biomass, 'out');
+    this.recordFlux('carbon', 'deathReturn', carbonReturned, 'internal');
+    if (carbonOverflow > 0) this.recordFlux('carbon', 'clampOverflow', carbonOverflow, 'out');
+
+    const nutrientTotal = p.nutrientBuffer + p.nutrientStore;
+    const nutrientOverflow = distribute(
+      this.nutrients,
+      rootCells.length ? rootCells : surfaceCells,
+      nutrientTotal,
+    );
+    this.recordFlux('nutrients', 'deathReturn', nutrientTotal - nutrientOverflow, 'internal');
+    if (nutrientOverflow > 0) this.recordFlux('nutrients', 'clampOverflow', nutrientOverflow, 'out');
+
+    const waterOverflow = distribute(this.moisture, surfaceCells.length ? surfaceCells : rootCells, p.waterBuffer);
+    this.recordFlux('water', 'deathReturn', p.waterBuffer - waterOverflow, 'internal');
+    if (waterOverflow > 0) {
+      const runoff = this.addSurfaceWater(gx, waterOverflow);
+      if (runoff > 0) this.recordFlux('water', 'runoff', runoff, 'out');
+    }
+
+    for (const h of this.hyphae) {
+      if (h.dockedPlantId === p.id) {
+        h.dockedPlantId = null;
+        this.dockedHyphaCount--;
+      }
+    }
+    for (const b of this.pollinators) {
+      if (b.targetPlantId === p.id) b.targetPlantId = null;
+    }
+    for (let i = this.mushrooms.length - 1; i >= 0; i--) {
+      const m = this.mushrooms[i];
+      if (m.attachedTreeId === p.id) {
+        const ci = this.idx(gx, clamp(this.surfaceY[gx], 0, this.height - 1));
+        const overflow = this.addToField(this.organic, ci, MUSHROOM_CARBON);
+        if (overflow > 0) this.recordFlux('carbon', 'clampOverflow', overflow, 'out');
+        this.mushrooms.splice(i, 1);
+      }
+    }
+    for (const other of this.plants) {
+      if (other.climbTreeId === p.id) other.climbTreeId = undefined;
+      if (other.motherId === p.id) {
+        other.motherId = undefined;
+        other.motherX = undefined;
+        other.motherY = undefined;
+      }
+    }
+    p.biomass = 0;
+    p.waterBuffer = 0;
+    p.nutrientBuffer = 0;
+    p.nutrientStore = 0;
+  }
+
+  private advancePlant(p: Plant, dt: number, fastInit: boolean, shade = 0): void {
     p.age += dt;
     const gx = clamp(Math.floor(p.baseX), 0, this.width - 1);
     const sy = this.surfaceY[gx];
     if (Math.abs(p.baseY - sy) > 0.25 && Math.abs(sy - p.baseY) < 6) {
       p.baseY += (sy - p.baseY) * Math.min(1, dt * 0.35) * 0.25;
     }
-
-    let waterGain = 0;
-    let nutGain = 0;
-    let mycoCount = 0;
-    for (const r of p.roots) {
-      const ri = this.idx(clamp(Math.floor(r.x), 0, this.width - 1), clamp(Math.floor(r.y), 0, this.height - 1));
-      waterGain += this.moisture[ri] * 0.07;
-      nutGain += (this.nutrients[ri] * 0.06 + this.myceliumField[ri] * 0.04) * (r.mycorrhizal ? 1.85 : 1.0);
-      if (r.mycorrhizal) mycoCount++;
-    }
-    p.mycorrhizalLinks = mycoCount;
-
+    const traits = SPECIES_TRAITS[p.species];
+    const isTree = TREE_SPECIES_SET.has(p.species);
+    const isAquatic = p.species === 'anubias' || p.species === 'lily';
     const sun = 0.25 + (this.params.sunlight / 100) * 0.95;
     const growthSlider = 0.25 + (this.params.growthRate / 100) * 1.45;
-    const isAquatic = p.species === 'anubias' || p.species === 'lily';
-    if (isAquatic && this.surfaceWater[gx] > 0.5) waterGain += 0.4;
+    // Season warmth/fall factor, inlined from getSeason() to avoid an
+    // object allocation per plant per tick; values are identical.
+    const dayOfYear = Math.floor(this.simTime * 1.8) % 365;
+    const seasonWarmth = dayOfYear < 91 ? 0.72 : dayOfYear < 182 ? 1.0 : dayOfYear < 273 ? 0.65 : 0.35;
+    const seasonFallFactor = dayOfYear < 182 ? 0 : dayOfYear < 273 ? (dayOfYear - 182) / 91 : 0.22;
 
-    p.waterBuffer = clamp(p.waterBuffer + waterGain * dt - 0.045 * dt, 0, 1.5);
-    p.nutrientBuffer = clamp(p.nutrientBuffer + nutGain * dt - 0.025 * dt, 0, 1.5);
-    const growthFactor = fastInit
-      ? 1.25
-      : clamp((0.3 + p.waterBuffer * 0.55) * (0.3 + p.nutrientBuffer * 0.55) * sun * growthSlider * (1 + Math.min(0.85, mycoCount * 0.14)), 0.06, 2.8);
+    // One pass over the roots collects moisture/nutrient means, uptake
+    // capacities (same per-accumulator summation order as the separate
+    // loops this replaces) and each root's cell index for the uptake
+    // passes below, instead of recomputing clamped indices four times.
+    const W = this.width;
+    const H = this.height;
+    const moisture = this.moisture;
+    const nutrients = this.nutrients;
+    const myceliumField = this.myceliumField;
+    if (p.roots.length > this.rootCellScratch.length) {
+      this.rootCellScratch = new Int32Array(p.roots.length * 2);
+    }
+    const rootCells = this.rootCellScratch;
+    let mycoCount = 0;
+    let rootMoisture = 0;
+    let rootNutrients = 0;
+    let waterCapacity = 0;
+    let nutrientCapacity = 0;
+    for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+      const r = p.roots[ri2];
+      const rx = Math.floor(r.x);
+      const ry = Math.floor(r.y);
+      const ri = (ry < 0 ? 0 : ry > H - 1 ? H - 1 : ry) * W + (rx < 0 ? 0 : rx > W - 1 ? W - 1 : rx);
+      rootCells[ri2] = ri;
+      rootMoisture += moisture[ri];
+      rootNutrients += nutrients[ri];
+      if (r.mycorrhizal) mycoCount++;
+      if (!fastInit) {
+        waterCapacity += moisture[ri] * (r.mycorrhizal ? 0.0042 : 0.0026) * dt * 10;
+        nutrientCapacity +=
+          (nutrients[ri] + (r.mycorrhizal ? myceliumField[ri] * 0.18 : 0)) *
+          (r.mycorrhizal ? 0.0022 : 0.0013) * dt * 10;
+      }
+    }
+    p.mycorrhizalLinks = mycoCount;
+    const rootCount = Math.max(1, p.roots.length);
+    rootMoisture /= rootCount;
+    rootNutrients /= rootCount;
+    if (isAquatic || p.species === 'reed') {
+      rootMoisture = Math.max(rootMoisture, clamp(this.surfaceWater[gx] / 3, 0, 1));
+    }
 
-    const nodeMap = new Map<number, PlantNode>();
+    let growthFactor = 1.25;
+    if (!fastInit) {
+      // ---- Conserving uptake, transpiration and nutrient incorporation ----
+      let leafArea = 0;
+      for (const n of p.nodes) {
+        if (n.hasLeaf) leafArea += n.leafGrowth * n.leafSize;
+      }
+      leafArea = leafArea / 50 + p.maturity * 0.35;
+      const tempFactor = 0.55 + (this.params.temperature / 100) * 0.9;
+      const transpRate =
+        (isTree ? 0.013 : p.species === 'shrub' || p.species === 'bush' || p.species === 'vine' ? 0.007 : 0.0035) *
+        (0.3 + p.maturity * 0.9) *
+        traits.waterNeed * 1.6 *
+        sun * tempFactor * (0.45 + seasonWarmth * 0.65) *
+        (0.45 + p.health * 0.55) *
+        (isAquatic ? 0.35 : 1);
+      const waterTarget = 0.55 + traits.waterNeed * 0.55;
+      const waterDemand = transpRate * dt + Math.max(0, waterTarget - p.waterBuffer) * 0.1 * dt;
+      const nutrientTarget = 0.75;
+      const incorporationRate = p.biomass * 0.00012 + leafArea * 0.0006;
+      const nutrientDemand =
+        incorporationRate * dt + Math.max(0, nutrientTarget - p.nutrientBuffer) * 0.08 * dt;
+
+      // Extract from root cells in proportion to each root's capacity
+      // (computed in the root pass above). Mycorrhizal roots extract
+      // faster and from lower concentrations, but every unit taken still
+      // leaves the soil cell. Per-root caps are recomputed here from the
+      // live cell values, exactly as before, so roots sharing a cell see
+      // each other's extraction.
+      let waterUptake = 0;
+      let nutrientUptake = 0;
+      if (waterCapacity > 0 && waterDemand > 0) {
+        const total = Math.min(waterDemand, waterCapacity);
+        for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+          const r = p.roots[ri2];
+          const ci = rootCells[ri2];
+          const waterCap = moisture[ci] * (r.mycorrhizal ? 0.0042 : 0.0026) * dt * 10;
+          const take = Math.min(moisture[ci] * 0.5, (total * waterCap) / waterCapacity);
+          moisture[ci] -= take;
+          waterUptake += take;
+        }
+      }
+      if ((isAquatic || p.species === 'reed') && waterUptake < waterDemand) {
+        const take = Math.min(this.surfaceWater[gx], waterDemand - waterUptake);
+        this.surfaceWater[gx] -= take;
+        waterUptake += take;
+      }
+      if (nutrientCapacity > 0 && nutrientDemand > 0) {
+        const total = Math.min(nutrientDemand, nutrientCapacity);
+        for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+          const r = p.roots[ri2];
+          const ci = rootCells[ri2];
+          const nutrientCap =
+            (nutrients[ci] + (r.mycorrhizal ? myceliumField[ci] * 0.18 : 0)) *
+            (r.mycorrhizal ? 0.0022 : 0.0013) * dt * 10;
+          const take = Math.min(nutrients[ci] * 0.5, (total * nutrientCap) / nutrientCapacity);
+          nutrients[ci] -= take;
+          nutrientUptake += take;
+        }
+      }
+      if (waterUptake > 0) this.recordFluxKey('water.rootUptake', 'water', waterUptake, 'internal');
+      if (nutrientUptake > 0) this.recordFluxKey('nutrients.rootUptake', 'nutrients', nutrientUptake, 'internal');
+
+      const transpired = Math.min(p.waterBuffer + waterUptake, transpRate * dt);
+      p.waterBuffer = clamp(p.waterBuffer + waterUptake - transpired, 0, 1.6);
+      if (transpired > 0) this.recordFluxKey('water.transpiration', 'water', transpired, 'out');
+      const incorporated = Math.min(p.nutrientBuffer + nutrientUptake, incorporationRate * dt);
+      p.nutrientBuffer = clamp(p.nutrientBuffer + nutrientUptake - incorporated, 0, 1.6);
+      p.nutrientStore += incorporated;
+      if (incorporated > 0) this.recordFluxKey('nutrients.incorporation', 'nutrients', incorporated, 'internal');
+
+      // ---- Photosynthesis and respiration (carbon/biomass budget) ----
+      const lightAvailable = clamp((this.params.sunlight / 100) * (1 - shade), 0, 1);
+      const waterFactor = clamp(p.waterBuffer / Math.max(0.2, waterTarget), 0, 1);
+      const nutrientFactor = clamp(p.nutrientBuffer / nutrientTarget, 0, 1);
+      const individual = p.scale / plantScaleFor(p.species);
+      const biomassCap = traits.biomass * individual * individual * 1.5;
+      const grossRate =
+        leafArea * 0.009 * (0.15 + lightAvailable) * (0.25 + waterFactor * 0.75) *
+        (0.35 + nutrientFactor * 0.65) * growthSlider * (0.5 + seasonWarmth * 0.6) *
+        clamp(1 - p.biomass / Math.max(0.1, biomassCap), 0.04, 1) * (0.35 + p.health * 0.65);
+      const respirationRate = p.biomass * 0.00022 * tempFactor;
+      const gross = grossRate * dt;
+      const respiredWanted = respirationRate * dt;
+      const newBiomass = Math.max(0, p.biomass + gross - respiredWanted);
+      const respired = gross + p.biomass - newBiomass;
+      p.biomass = newBiomass;
+      if (gross > 0) {
+        this.recordFluxKey('carbon.photosynthesis', 'carbon', gross, 'in');
+        this.recordFluxKey('biomass.photosynthesis', 'biomass', gross, 'in');
+      }
+      if (respired > 0) {
+        this.recordFluxKey('carbon.plantRespiration', 'carbon', respired, 'out');
+        this.recordFluxKey('biomass.plantRespiration', 'biomass', respired, 'out');
+      }
+      p.energy = clamp(0.2 + p.health * 0.55 + waterFactor * 0.25, 0, 1.2);
+
+      // ---- Stress, health and senescence ----
+      const waterAvail = clamp(0.55 * (p.waterBuffer / Math.max(0.2, waterTarget)) + 0.45 * (rootMoisture / Math.max(0.15, traits.waterNeed)), 0, 1.2);
+      const nutrientAvail = clamp(0.6 * (p.nutrientBuffer / nutrientTarget) + 0.4 * (rootNutrients / 0.4), 0, 1.2);
+      p.stressWater = clamp((0.52 - waterAvail) / 0.52, 0, 1);
+      p.stressNutrient = clamp((0.42 - nutrientAvail) / 0.42, 0, 1);
+      p.stressLight = clamp((traits.lightNeed - lightAvailable) / Math.max(0.1, traits.lightNeed), 0, 1);
+      const ageFrac = p.age / Math.max(1, p.lifespan);
+      p.stressAge = clamp((ageFrac - 0.72) / 0.38, 0, 1);
+      p.stress = clamp(
+        0.42 * p.stressWater + 0.3 * p.stressNutrient + 0.14 * p.stressLight + 0.4 * p.stressAge +
+          0.3 * Math.max(p.stressWater, p.stressNutrient, p.stressAge),
+        0,
+        1,
+      );
+      p.stressExposure.drought += p.stressWater * dt;
+      p.stressExposure.starvation += p.stressNutrient * dt;
+      p.stressExposure.senescence += p.stressAge * dt;
+      if (p.stress > 0.34) {
+        p.health -= (p.stress - 0.34) * 0.016 * dt * (p.maturity < 0.15 ? 1.5 : 1);
+      } else if (p.stress < 0.2) {
+        p.health += (1 - p.health) * 0.012 * dt * 10 * 0.1;
+      }
+      p.health = clamp(p.health, 0, 1);
+
+      growthFactor = clamp(
+        (0.3 + p.waterBuffer * 0.55) * (0.3 + p.nutrientBuffer * 0.55) * sun * growthSlider *
+          (1 + Math.min(0.85, mycoCount * 0.05)) * (0.2 + p.health * 0.8) * (1 - shade * 0.45),
+        0.04,
+        2.8,
+      );
+    }
+
     for (const n of p.nodes) {
-      nodeMap.set(n.id, n);
       n.age += dt;
+      // Mature trees keep expanding their canopy slowly after reaching the
+      // node cap: branch segments and leaves continue to enlarge.
+      if (!fastInit && isTree && p.nodes.length >= p.maxNodes && p.health > 0.45 && (n.kind === 'branch' || n.kind === 'twig')) {
+        n.targetLength = Math.min(9.5 * p.scale, n.targetLength + dt * 0.006 * growthFactor);
+        if (n.hasLeaf) n.leafSize = Math.min(6.2 * p.scale, n.leafSize + dt * 0.004 * growthFactor);
+      }
       if (n.length < n.targetLength) {
-        n.length = Math.min(n.targetLength, n.length + dt * growthFactor * (TREE_SPECIES.includes(p.species) ? 0.95 : 1.1));
+        n.length = Math.min(n.targetLength, n.length + dt * growthFactor * (isTree ? 0.72 : 1.1));
       }
       if (n.hasLeaf && n.leafGrowth < 1) {
         n.leafGrowth = Math.min(1, n.leafGrowth + dt * growthFactor * 0.3);
@@ -2374,9 +3270,11 @@ export class TerrariumEngine {
       if (n.hasFlower && n.flowerGrowth < 1) {
         n.flowerGrowth = Math.min(1, n.flowerGrowth + dt * growthFactor * 0.22);
       }
-      if (TREE_SPECIES.includes(p.species) && n.kind === 'stem') {
-        n.thickness = Math.min(6.4 * p.scale, n.thickness + dt * 0.022 * growthFactor * (1 - n.depthFactor * 0.65));
+      if (isTree && n.kind === 'stem') {
+        // Secondary thickening continues for the tree's whole life, slowly.
+        n.thickness = Math.min(9.4 * p.scale, n.thickness + dt * 0.015 * growthFactor * (1 - n.depthFactor * 0.65));
       }
+      n.senescence = fastInit ? 0 : clamp(p.stressAge * 0.8 + (1 - p.health) * 0.35, 0, 1);
     }
 
     for (const n of p.nodes) {
@@ -2384,7 +3282,13 @@ export class TerrariumEngine {
         n.x = p.baseX;
         n.y = p.baseY;
       } else {
-        const parent = nodeMap.get(n.parentId);
+        // Node ids are issued sequentially from 1 and nodes are never
+        // removed, so the parent normally sits at parentId - 1; fall back
+        // to a search if a restored snapshot ever breaks that layout.
+        let parent = p.nodes[n.parentId - 1];
+        if (!parent || parent.id !== n.parentId) {
+          parent = p.nodes.find((candidate) => candidate.id === n.parentId) as PlantNode;
+        }
         if (parent) {
           n.x = parent.x + Math.cos(parent.angle) * parent.length;
           n.y = parent.y + Math.sin(parent.angle) * parent.length;
@@ -2394,28 +3298,30 @@ export class TerrariumEngine {
 
     p.maturity = clamp(p.nodes.length / p.maxNodes, 0, 1);
     p.stage = computeGrowthStage(p.species, p.maturity, p.age);
+    if (!fastInit && p.age > p.lifespan * 0.82 && p.maturity > 0.45) p.stage = 'Senescent';
 
-    const growProb = fastInit ? 0.68 : 0.18 * growthFactor;
+    // Trees add nodes more slowly than herbs but for far longer, reaching a
+    // much larger final canopy.
+    const growProb = fastInit ? 0.68 : 0.18 * growthFactor * (isTree ? 0.52 : 1);
     if (p.nodes.length < p.maxNodes && this.rng.plants.next() < growProb * (fastInit ? 1 : dt * 4.5)) {
       this.spawnShootSegment(p);
     }
 
-    const maxRoots = TREE_SPECIES.includes(p.species) ? 44 : 18;
-    if (p.roots.length < maxRoots && this.rng.plants.next() < (fastInit ? 0.5 : 0.11 * growthFactor * (fastInit ? 1 : dt * 4))) {
+    const maxRoots = isTree ? 78 : 18;
+    if (p.roots.length < maxRoots && this.rng.plants.next() < (fastInit ? 0.5 : 0.11 * growthFactor * (isTree ? 0.72 : 1) * dt * 4)) {
       this.spawnRootSegment(p);
     }
 
     // Clonal / nodal propagation via horizontal runners, rhizomes, and suckers!
-    if (!fastInit && CLONAL_SPECIES.includes(p.species) && p.maturity >= 0.62 && this.plants.length < MAX_PLANTS) {
+    if (!fastInit && CLONAL_SPECIES_SET.has(p.species) && p.maturity >= 0.62 && p.health > 0.35 && this.plants.length < MAX_PLANTS) {
       p.cloneTimer -= dt * growthFactor;
       if (p.cloneTimer <= 0) {
         p.cloneTimer = p.species === 'aspen' ? 24 + this.rng.plants.next() * 20 : 18 + this.rng.plants.next() * 18;
         const spread = p.species === 'aspen' ? 14 + this.rng.plants.next() * 16 : p.species === 'agave' ? 5 + this.rng.plants.next() * 7 : 6 + this.rng.plants.next() * 10;
         const dir = this.rng.plants.next() < 0.5 ? -1 : 1;
         const cx = clamp(Math.floor(p.baseX + dir * spread), 5, this.width - 6);
-        // Only clone if space isn't crowded by same species
         let crowded = false;
-        const minCloneDist = p.species === 'aspen' ? 10 : 4.2;
+        const minCloneDist = p.species === 'aspen' ? 13 : 4.2;
         for (const o of this.plants) {
           if (o.species === p.species && Math.abs(o.baseX - cx) < minCloneDist) {
             crowded = true;
@@ -2424,26 +3330,70 @@ export class TerrariumEngine {
         }
         const needWater = p.species === 'anubias' || p.species === 'lily';
         if (!crowded && (!needWater || this.surfaceWater[cx] > 1.2)) {
-          const pup = this.spawnPlant(cx, p.species, 0.08, clamp((p.scale / plantScaleFor(p.species)) * (0.72 + this.rng.plants.next() * 0.25), 0.65, 1.15));
+          const pup = this.spawnPlant(
+            cx,
+            p.species,
+            0.08,
+            clamp((p.scale / plantScaleFor(p.species)) * (0.72 + this.rng.plants.next() * 0.25), 0.65, 1.15),
+            'clone',
+          );
           if (pup) {
             pup.colonyId = p.colonyId;
             pup.motherId = p.id;
             pup.motherX = p.baseX;
             pup.motherY = p.baseY + (p.species === 'aspen' ? 6 : 2.5);
+            // The pup's initial stocks are transferred from the parent;
+            // any shortfall is an accounted external (seed reserve) input.
+            const biomassFromParent = Math.min(pup.biomass, p.biomass * 0.3);
+            p.biomass -= biomassFromParent;
+            this.recordFlux('biomass', 'clonalTransfer', biomassFromParent, 'internal');
+            this.recordFlux('carbon', 'clonalTransfer', biomassFromParent, 'internal');
+            if (pup.biomass > biomassFromParent) {
+              this.recordFlux('carbon', 'plantingInput', pup.biomass - biomassFromParent, 'in');
+              this.recordFlux('biomass', 'plantingInput', pup.biomass - biomassFromParent, 'in');
+            }
+            const nutrientNeed = pup.nutrientBuffer + pup.nutrientStore;
+            const nutrientFromParent = Math.min(nutrientNeed, p.nutrientStore * 0.3 + p.nutrientBuffer * 0.3);
+            const fromStore = Math.min(p.nutrientStore, nutrientFromParent);
+            p.nutrientStore -= fromStore;
+            p.nutrientBuffer -= nutrientFromParent - fromStore;
+            this.recordFlux('nutrients', 'clonalTransfer', nutrientFromParent, 'internal');
+            if (nutrientNeed > nutrientFromParent) {
+              this.recordFlux('nutrients', 'plantingInput', nutrientNeed - nutrientFromParent, 'in');
+            }
+            const waterFromParent = Math.min(pup.waterBuffer, p.waterBuffer * 0.3);
+            p.waterBuffer -= waterFromParent;
+            this.recordFlux('water', 'clonalTransfer', waterFromParent, 'internal');
+            if (pup.waterBuffer > waterFromParent) {
+              this.recordFlux('water', 'plantingInput', pup.waterBuffer - waterFromParent, 'in');
+            }
           }
         }
       }
     }
 
-    // Seasonal & slider-driven litter shedding
+    // Seasonal & slider-driven litter shedding: litter carbon/nutrients are
+    // deducted from the plant, not created by the particle.
     if (!fastInit && p.maturity > 0.4 && this.params.litterShedding > 5 && !isAquatic) {
-      const { fallFactor } = this.getSeason();
+      const fallFactor = seasonFallFactor;
       const shedRate = (this.params.litterShedding / 100) * (1 + fallFactor * 2.2);
       p.litterTimer -= dt * shedRate;
       if (p.litterTimer <= 0) {
         p.litterTimer = 8 + this.rng.plants.next() * 12;
         const leafNode = p.nodes[Math.floor(this.rng.plants.next() * p.nodes.length)];
-        if (leafNode && this.splashes.length < MAX_SPLASH) {
+        const litterCarbon = isTree ? 0.32 : p.species === 'shrub' || p.species === 'bush' || p.species === 'vine' ? 0.3 : 0.14;
+        const reserve = traits.biomass * 0.06;
+        if (leafNode && this.splashes.length < MAX_SPLASH && p.biomass - litterCarbon > reserve) {
+          const litterNutrientsWanted = litterCarbon * 0.035;
+          const fromStore = Math.min(p.nutrientStore, litterNutrientsWanted);
+          const fromBuffer = Math.min(p.nutrientBuffer, litterNutrientsWanted - fromStore);
+          const litterNutrients = fromStore + fromBuffer;
+          p.biomass -= litterCarbon;
+          p.nutrientStore -= fromStore;
+          p.nutrientBuffer -= fromBuffer;
+          this.recordFlux('biomass', 'litterfall', litterCarbon, 'out');
+          this.recordFlux('carbon', 'litterfall', litterCarbon, 'internal');
+          this.recordFlux('nutrients', 'litterfall', litterNutrients, 'internal');
           this.splashes.push({
             x: leafNode.x,
             y: leafNode.y,
@@ -2455,8 +3405,9 @@ export class TerrariumEngine {
             kind: leafNode.hasFlower ? 'petal' : 'litter',
             color: leafNode.hasFlower ? `hsl(${leafNode.flowerHue}, 68%, 74%)` : fallFactor > 0.35 ? '#b37a3b' : '#7b5f38',
             material: Material.Litter,
-            organic: 0.95,
-            mineral: 0.48,
+            organic: litterCarbon,
+            mineral: litterNutrients,
+            water: 0,
           });
         }
       }
@@ -2525,11 +3476,37 @@ export class TerrariumEngine {
     // 3. PINE: Excurrent straight central trunk with tiered horizontal whorled conifer branches!
     if (p.species === 'pine') {
       const leaders = p.nodes.filter((n) => n.isLeader && n.isTip && n.length >= n.targetLength * 0.58);
-      if (leaders.length === 0) return;
+      if (leaders.length === 0) {
+        // Leader finished: whorl branchlets keep forking so the pine keeps
+        // gaining canopy for a long time instead of stopping at ~26 nodes.
+        const branchTips = p.nodes.filter(
+          (n) => n.isTip && (n.kind === 'whorl' || n.kind === 'twig') && n.length >= n.targetLength * 0.55 && n.depth < 13,
+        );
+        if (branchTips.length === 0) return;
+        const tip = branchTips[Math.floor(this.rng.plants.next() * branchTips.length)];
+        const tx = tip.x + Math.cos(tip.angle) * tip.length;
+        const ty = tip.y + Math.sin(tip.angle) * tip.length;
+        if (ty < 14) {
+          tip.isTip = false;
+          return;
+        }
+        const side = tip.angle < -Math.PI * 0.5 ? -1 : 1;
+        for (const spread of [0.18, 0.62]) {
+          if (p.nodes.length >= p.maxNodes) break;
+          this.pushTreeNode(
+            p, tip, tx, ty, tip.depth + 1,
+            tip.angle + side * spread * (spread < 0.3 ? -0.4 : 1),
+            4.6 * p.scale, Math.max(0.35, tip.thickness * 0.72),
+            'twig', true, side, 3.0 * p.scale, false,
+          );
+        }
+        tip.isTip = false;
+        return;
+      }
       const leader = leaders[0];
       const endX = leader.x + Math.cos(leader.angle) * leader.length;
       const endY = leader.y + Math.sin(leader.angle) * leader.length;
-      if (endY < 14 || leader.depth >= 12) {
+      if (endY < 14 || leader.depth >= 15) {
         leader.isTip = false;
         return;
       }
@@ -2553,7 +3530,7 @@ export class TerrariumEngine {
             targetLength: wLen,
             thickness: Math.max(0.45, 1.35 * taper * p.scale),
             age: 0,
-            isTip: false,
+            isTip: true,
             isLeader: false,
             kind: 'whorl',
             hasLeaf: true,
@@ -2587,7 +3564,7 @@ export class TerrariumEngine {
         return;
       }
       const depth = tip.depth + 1;
-      if (depth >= 4 && tip.kind === 'branch') {
+      if (depth >= 5 && tip.kind === 'branch' && this.rng.plants.next() < 0.55) {
         // Spawn drooping trailing weeping curtains!
         for (let k = 0; k < 2 && p.nodes.length < p.maxNodes; k++) {
           const sx = endX + (k - 0.5) * 1.4;
@@ -2626,9 +3603,9 @@ export class TerrariumEngine {
       const s = this.rng.plants.next() < 0.5 ? 1 : -1;
       const a1 = lerp(tip.angle - s * 0.42, -Math.PI * 0.5, photo * 0.5);
       const a2 = lerp(tip.angle + s * 0.65, -Math.PI * 0.5, photo * 0.3);
-      this.pushTreeNode(p, tip, endX, endY, depth, a1, 5.2 * p.scale, Math.max(0.7, tip.thickness * 0.78), 'branch', false, s, 3.2, tip.isLeader);
+      this.pushTreeNode(p, tip, endX, endY, depth, a1, 5.2 * p.scale, Math.max(0.7, tip.thickness * 0.78), 'branch', depth >= 3, s, 3.4 * p.scale, tip.isLeader);
       if (depth >= 2 && p.nodes.length < p.maxNodes) {
-        this.pushTreeNode(p, tip, endX, endY, depth, a2, 5.0 * p.scale, Math.max(0.6, tip.thickness * 0.72), 'branch', false, -s, 3.2, false);
+        this.pushTreeNode(p, tip, endX, endY, depth, a2, 5.0 * p.scale, Math.max(0.6, tip.thickness * 0.72), 'branch', depth >= 3, -s, 3.4 * p.scale, false);
       }
       tip.isTip = false;
       return;
@@ -3063,7 +4040,7 @@ export class TerrariumEngine {
       targetLength: Math.max(2.6, targetLength),
       thickness,
       age: 0,
-      isTip: depth < 9,
+      isTip: depth < 12,
       isLeader,
       kind,
       hasLeaf,
@@ -3083,12 +4060,12 @@ export class TerrariumEngine {
   }
 
   private spawnRootSegment(p: Plant): void {
-    const tips = p.roots.filter((r) => r.isTip && r.depth < (TREE_SPECIES.includes(p.species) ? 14 : 7));
+    const tips = p.roots.filter((r) => r.isTip && r.depth < (TREE_SPECIES_SET.has(p.species) ? 19 : 7));
     if (tips.length === 0) return;
     const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
     let bestAngle = tip.angle + (this.rng.plants.next() - 0.5) * 0.7;
     let bestScore = -999;
-    const len = (TREE_SPECIES.includes(p.species) ? 3.8 : 2.5) * SCALE.root;
+    const len = (TREE_SPECIES_SET.has(p.species) ? 4.5 : 2.5) * SCALE.root;
 
     for (let c = 0; c < 4; c++) {
       const cand = tip.angle + (this.rng.plants.next() - 0.5) * 1.25;
@@ -3143,19 +4120,24 @@ export class TerrariumEngine {
             vy: 42 + this.rng.ecology.next() * 16,
             size: (1.0 + this.rng.ecology.next() * 0.6) * SCALE.rain,
             alpha: 0.68,
-            water: 0.55,
+            water: 0.055,
           });
+          this.recordFlux('water', 'brushRain', 0.055, 'in');
         }
       }
     } else if (tool === 'water') {
       for (let dx = -5; dx <= 5; dx++) {
         const x = clamp(cx + dx, 0, this.width - 1);
-        this.surfaceWater[x] = Math.min(36, this.surfaceWater[x] + 0.55 * (1 - Math.abs(dx) / 6));
+        const amount = 0.55 * (1 - Math.abs(dx) / 6);
+        this.recordFlux('water', 'brushWater', amount, 'in');
+        const runoff = this.addSurfaceWater(x, amount);
+        if (runoff > 0) this.recordFlux('water', 'runoff', runoff, 'out');
       }
     } else if (tool === 'sediment') {
       for (let i = 0; i < 10; i++) {
         if (this.splashes.length < MAX_SPLASH) {
           const mat = this.rng.ecology.next() < 0.52 ? Material.Sand : this.rng.ecology.next() < 0.6 ? Material.Clay : Material.Loam;
+          const brushOrganic = mat === Material.Loam ? 0.45 : 0.08;
           this.splashes.push({
             x: clamp(gx + (this.rng.ecology.next() - 0.5) * 14, 2, this.width - 3),
             y: Math.min(this.surfaceY[cx] - 3, gy + (this.rng.ecology.next() - 0.5) * 5),
@@ -3167,9 +4149,13 @@ export class TerrariumEngine {
             kind: 'sediment',
             color: mat === Material.Sand ? '#c0a276' : mat === Material.Clay ? '#957253' : '#5e4b39',
             material: mat,
-            organic: mat === Material.Loam ? 0.45 : 0.08,
+            organic: brushOrganic,
             mineral: 0.35,
+            water: 0.18,
           });
+          this.recordFlux('carbon', 'brushSediment', brushOrganic, 'in');
+          this.recordFlux('nutrients', 'brushSediment', 0.35, 'in');
+          this.recordFlux('water', 'brushSediment', 0.18, 'in');
         }
       }
     } else if (tool === 'litter') {
@@ -3188,11 +4174,18 @@ export class TerrariumEngine {
             material: Material.Litter,
             organic: 0.96,
             mineral: 0.52,
+            water: 0.1,
           });
+          this.recordFlux('carbon', 'brushLitter', 0.96, 'in');
+          this.recordFlux('nutrients', 'brushLitter', 0.52, 'in');
+          this.recordFlux('water', 'brushLitter', 0.1, 'in');
         }
       }
     } else if (tool === 'excavate') {
       const r = 6;
+      let removedWater = 0;
+      let removedCarbon = 0;
+      let removedNutrients = 0;
       for (let dy = -r; dy <= r; dy++) {
         for (let dx = -r; dx <= r; dx++) {
           if (dx * dx + dy * dy <= r * r) {
@@ -3200,7 +4193,10 @@ export class TerrariumEngine {
             const y = cy + dy;
             if (x >= 0 && x < this.width && y >= Math.floor(this.height * 0.24) && y < this.height - 4) {
               const i = this.idx(x, y);
-              if (this.material[i] !== Material.Bedrock) {
+              if (this.material[i] !== Material.Bedrock && this.material[i] !== Material.Air) {
+                removedWater += this.moisture[i];
+                removedCarbon += this.organic[i];
+                removedNutrients += this.nutrients[i];
                 this.material[i] = Material.Air;
                 this.moisture[i] = 0;
                 this.organic[i] = 0;
@@ -3210,6 +4206,9 @@ export class TerrariumEngine {
           }
         }
       }
+      this.recordFlux('water', 'brushExcavate', removedWater, 'out');
+      this.recordFlux('carbon', 'brushExcavate', removedCarbon, 'out');
+      this.recordFlux('nutrients', 'brushExcavate', removedNutrients, 'out');
       this.recomputeSurfaceHeights();
       this.solidCells = this.countSolidCells();
       this.soilDirty = true;
@@ -3288,6 +4287,7 @@ export class TerrariumEngine {
         hydroRowCursor: this.hydroRowCursor,
       },
       activeFaunaBrush: this.activeFaunaBrush,
+      ledger: JSON.parse(JSON.stringify(this.ledger)) as BudgetLedgerState,
       width: this.width,
       height: this.height,
       fields: {
@@ -3403,6 +4403,14 @@ export class TerrariumEngine {
     dequantisePh(ph, this.phField);
     dequantise01(oxygen, this.oxygenField);
     dequantise01(mycelium, this.myceliumField);
+    this.myceliumActiveMark.fill(0);
+    this.myceliumActiveCount = 0;
+    for (let i = 0; i < this.size; i++) {
+      if (this.myceliumField[i] !== 0) {
+        this.myceliumActiveMark[i] = 1;
+        this.myceliumActiveCells[this.myceliumActiveCount++] = i;
+      }
+    }
     dequantise01(burrow, this.burrowField);
     dequantise01(strata, this.strataLayer);
     if (grain) {
@@ -3440,9 +4448,32 @@ export class TerrariumEngine {
     this.pondCritters = e.pondCritters as PondCritter[];
     this.pollinators = e.pollinators as Pollinator[];
 
+    // Migrate plants from older snapshots that lack budget/mortality fields.
+    for (const plant of this.plants) {
+      const traits = SPECIES_TRAITS[plant.species] ?? SPECIES_TRAITS.grass;
+      const individual = plant.scale / plantScaleFor(plant.species);
+      if (!Number.isFinite(plant.biomass)) {
+        const frac = 0.03 + 0.97 * Math.pow(clamp(plant.maturity ?? 0, 0, 1), 1.15);
+        plant.biomass = traits.biomass * individual * individual * frac;
+      }
+      if (!Number.isFinite(plant.nutrientStore)) plant.nutrientStore = plant.biomass * 0.035;
+      if (!Number.isFinite(plant.lifespan)) plant.lifespan = traits.lifespan;
+      if (!Number.isFinite(plant.health)) plant.health = 0.92;
+      plant.stress = Number.isFinite(plant.stress) ? plant.stress : 0;
+      plant.stressWater = Number.isFinite(plant.stressWater) ? plant.stressWater : 0;
+      plant.stressNutrient = Number.isFinite(plant.stressNutrient) ? plant.stressNutrient : 0;
+      plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
+      plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
+      if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
+        plant.stressExposure = { drought: 0, starvation: 0, senescence: 0 };
+      }
+    }
+
     this.hyphaMap.clear();
     this.hyphaChildren.clear();
+    this.dockedHyphaCount = 0;
     for (const h of this.hyphae) {
+      if (h.dockedPlantId !== null) this.dockedHyphaCount++;
       this.hyphaMap.set(h.id, h);
       if (h.parentId !== null) {
         let arr = this.hyphaChildren.get(h.parentId);
@@ -3472,6 +4503,13 @@ export class TerrariumEngine {
     this.windPhase = snap.timers.windPhase;
     this.hydroRowCursor = snap.timers.hydroRowCursor;
     this.activeFaunaBrush = snap.activeFaunaBrush as FaunaBrushId;
+    if (snap.ledger) {
+      this.ledger = JSON.parse(JSON.stringify(snap.ledger)) as BudgetLedgerState;
+      this.ledgerActive = true;
+    } else {
+      // v1 snapshot: start a fresh ledger from the restored storage.
+      this.resetLedger();
+    }
     this.soilDirty = true;
     return snap;
   }
@@ -3502,9 +4540,13 @@ export class TerrariumEngine {
       reed: 0, anubias: 0, lily: 0, moss: 0,
     };
     let mycoLinks = 0;
+    let healthSum = 0;
+    let biomassSum = 0;
     for (const p of this.plants) {
       speciesCounts[p.species]++;
       mycoLinks += p.mycorrhizalLinks;
+      healthSum += p.health;
+      biomassSum += p.biomass;
     }
 
     const avgOrganic = soilCount ? Math.round((oSum / soilCount) * 100) : 0;
@@ -3570,6 +4612,15 @@ export class TerrariumEngine {
               : treeCount >= 5 && avgOrganic >= 46
                 ? 'Climax Canopy'
                 : 'Symbiotic',
+      budgets: this.budgetMetrics(),
+      budgetFluxes: { ...this.ledger.fluxes },
+      plantDeaths:
+        this.ledger.plantDeathsByCause.drought +
+        this.ledger.plantDeathsByCause.starvation +
+        this.ledger.plantDeathsByCause.senescence,
+      plantDeathsByCause: { ...this.ledger.plantDeathsByCause },
+      avgPlantHealth: this.plants.length ? healthSum / this.plants.length : 1,
+      totalBiomass: biomassSum,
     };
   }
 }

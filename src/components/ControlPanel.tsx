@@ -656,6 +656,48 @@ export function ControlPanel({
             </div>
           </div>
 
+          <div className="border-t border-[#202622]/70 pt-2">
+            <div className="mb-1 flex items-baseline justify-between">
+              <h3 className="text-[11px] font-medium text-[#9aa39a]">Resource Budgets</h3>
+              <span className="font-mono text-[10px] tabular-nums text-[#7f897f]">
+                health {Math.round(metrics.avgPlantHealth * 100)}% · biomass {metrics.totalBiomass.toFixed(0)}
+              </span>
+            </div>
+            <div className="space-y-1 text-[11px]">
+              {(
+                [
+                  ['Water', metrics.budgets.water, 'text-[#9ed0e4]'],
+                  ['Carbon', metrics.budgets.carbon, 'text-[#cfa878]'],
+                  ['Nutrients', metrics.budgets.nutrients, 'text-[#8ecf96]'],
+                  ['Biomass', metrics.budgets.biomass, 'text-[#95cf9f]'],
+                ] as const
+              ).map(([label, budget, colour]) => (
+                <div key={label} className="flex items-baseline justify-between gap-2 border-b border-[#1f2621] pb-1">
+                  <span className="text-[#8e978e]">{label}</span>
+                  <span className={`font-mono tabular-nums ${colour}`}>
+                    {budget.storage >= 1000 ? `${(budget.storage / 1000).toFixed(1)}k` : budget.storage.toFixed(0)}
+                  </span>
+                  <span className="font-mono tabular-nums text-[#7c857c]" title="Cumulative inputs / outputs since world creation">
+                    +{budget.input >= 1000 ? `${(budget.input / 1000).toFixed(1)}k` : budget.input.toFixed(0)}
+                    {' / −'}
+                    {budget.output >= 1000 ? `${(budget.output / 1000).toFixed(1)}k` : budget.output.toFixed(0)}
+                  </span>
+                  <span
+                    className="font-mono tabular-nums text-[#7c857c]"
+                    title="Budget closure error: storage minus (initial + in − out), relative to throughput"
+                  >
+                    Δ{(budget.closureRelative * 100).toFixed(3)}%
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className="mt-1.5 text-[10px] leading-relaxed text-[#727c73]">
+              Storage · cumulative in/out · closure error. Plant deaths {metrics.plantDeaths} (
+              {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.starvation}{' '}
+              starvation · {metrics.plantDeathsByCause.senescence} senescence).
+            </p>
+          </div>
+
           <p className="pt-0.5 text-[11px] leading-relaxed text-[#7c857c]">
             {metrics.treeCount} trees · {metrics.aquaticCount} aquatic · {metrics.groundCount} ground ·{' '}
             {Math.max(0, metrics.plantCount - metrics.treeCount - metrics.aquaticCount - metrics.groundCount)} understory

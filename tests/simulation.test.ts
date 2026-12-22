@@ -60,6 +60,18 @@ test('same seed + preset + fixed steps produces the same world', () => {
   assert.deepEqual(a.computeMetrics(), b.computeMetrics());
 });
 
+test('golden trajectory fingerprints are unchanged by optimisation work', () => {
+  // Captured at commit 3d45c8f (tranche 2) before the performance pass.
+  // Any change here means simulation outcomes moved, not just speed:
+  // update only alongside an intentional behaviour change.
+  const basin = new TerrariumEngine('basin', 'determinism-check');
+  basin.advanceFixedSteps(600);
+  assert.equal(fingerprint(basin), '1bd25366');
+  const oldgrowth = new TerrariumEngine('oldgrowth', 'determinism-check');
+  oldgrowth.advanceFixedSteps(600);
+  assert.equal(fingerprint(oldgrowth), '8b929ae9');
+});
+
 test('different seeds diverge', () => {
   const a = new TerrariumEngine('basin', 'seed-alpha');
   const b = new TerrariumEngine('basin', 'seed-beta');
@@ -186,10 +198,232 @@ test('entity scale calibration keeps the size hierarchy smaller overall', () => 
   const oak = basin.plants.find((p) => p.species === 'oak');
   const grass = basin.plants.find((p) => p.species === 'grass');
   assert.ok(oak && grass);
-  assert.ok(oak.scale < 1.0, `oak scale ${oak.scale} should be below the old ~1.24`);
+  assert.ok(oak.scale > 1.0, `oak scale ${oak.scale} reflects larger trees (was ~0.89)`);
   assert.ok(grass.scale < oak.scale, 'grass should be smaller than oak');
   assert.ok(basin.worms.every((w) => w.thickness < 1.4), 'worms should be thinner than before');
   assert.ok(basin.arthropods.every((a) => a.size < 0.8), 'arthropods should be smaller than before');
   assert.ok(basin.mushrooms.every((m) => m.capRadius < 3.2), 'mushroom caps should be smaller');
   void engine;
+});
+
+import { SCALE } from '../src/simulation/scale';
+import { DEFAULT_PARAMS, EMPTY_WORLD_PARAMS, Material, presetParams } from '../src/simulation/types';
+
+function soilCells(engine: TerrariumEngine): number {
+  let count = 0;
+  for (let i = 0; i < engine.size; i++) {
+    if (engine.material[i] !== Material.Air && engine.material[i] !== Material.Bedrock) count++;
+  }
+  return count;
+}
+
+test('resource budgets close over a run with named fluxes', () => {
+  const engine = new TerrariumEngine('basin', 'budget-check');
+  engine.advanceFixedSteps(1800);
+  const metrics = engine.computeMetrics();
+  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+    const budget = metrics.budgets[resource];
+    assert.ok(budget.storage > 0, `${resource} storage should be positive`);
+    assert.ok(
+      budget.closureRelative < 0.001,
+      `${resource} budget should close, relative error ${budget.closureRelative}`,
+    );
+  }
+  // The main couplings are present as named, accounted fluxes.
+  assert.ok((metrics.budgetFluxes['water.rain'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['water.transpiration'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['water.rootUptake'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['nutrients.rootUptake'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['carbon.photosynthesis'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['carbon.decompositionRespired'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['nutrients.decomposition'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['carbon.sedimentInput'] ?? 0) > 0);
+});
+
+test('root uptake depletes soil and decomposition consumes organic matter', () => {
+  const engine = new TerrariumEngine('empty', 'decomposition-check');
+  // A block of wet, organic loam with mycelium, no external inputs.
+  for (let x = 140; x < 180; x++) {
+    for (let y = engine.surfaceY[x] - 6; y < engine.surfaceY[x]; y++) {
+      const i = engine.idx(x, y);
+      engine.material[i] = Material.Loam;
+      engine.organic[i] = 0.9;
+      engine.moisture[i] = 0.85;
+      engine.nutrients[i] = 0.1;
+      engine.myceliumField[i] = 0.6;
+    }
+  }
+  engine.recomputeSurfaceHeights();
+  engine.params.rainfall = 0;
+  engine.params.sedimentFlux = 0;
+  engine.params.evaporation = 0;
+  engine.params.decompositionRate = 100;
+  engine.params.humusDecay = 100;
+  engine.resetLedger();
+  const organicBefore = engine.budgetStorage().carbon;
+  const nutrientsBefore = engine.budgetStorage().nutrients;
+  engine.advanceFixedSteps(1200);
+  assert.ok(engine.budgetStorage().carbon < organicBefore, 'decomposition must consume organic carbon');
+  assert.ok(engine.budgetStorage().nutrients > nutrientsBefore, 'decomposition must release nutrients');
+  assert.ok(engine.computeMetrics().budgets.carbon.closureRelative < 0.001);
+});
+
+test('plants die under sustained drought but survive benign presets', () => {
+  const drought = new TerrariumEngine('empty', 'drought-check');
+  drought.params.rainfall = 0;
+  drought.params.sedimentFlux = 0;
+  drought.params.evaporation = 100;
+  drought.params.sunlight = 100;
+  drought.params.temperature = 100;
+  const oak = drought.spawnPlant(160, 'oak', 0.8);
+  assert.ok(oak);
+  drought.advanceFixedSteps(14400);
+  const droughtMetrics = drought.computeMetrics();
+  assert.ok(droughtMetrics.plantDeaths > 0, 'sustained drought should kill plants');
+  assert.ok(droughtMetrics.plantDeathsByCause.drought > 0, 'death should be attributed to drought');
+  assert.ok(!drought.plants.some((p) => p.id === oak.id), 'dead plant should be removed');
+
+  const benign = new TerrariumEngine('basin', 'benign-check');
+  benign.advanceFixedSteps(3600);
+  const benignMetrics = benign.computeMetrics();
+  assert.equal(benignMetrics.plantDeaths, 0, 'default basin should not suffer mortality in 60 sim-seconds');
+  assert.ok(benignMetrics.avgPlantHealth > 0.8);
+  assert.ok(benignMetrics.plantCount >= 50);
+});
+
+test('long runs keep invariants across presets', () => {
+  for (const preset of PRESETS) {
+    const engine = new TerrariumEngine(preset.id, 'long-run');
+    engine.advanceFixedSteps(3600);
+    const metrics = engine.computeMetrics();
+    assert.ok(Number.isFinite(metrics.totalBiomass) && metrics.totalBiomass >= 0);
+    assert.ok(metrics.plantCount <= 110, `${preset.id} plant cap respected`);
+    for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+      assert.ok(metrics.budgets[resource].storage >= 0, `${preset.id} ${resource} storage negative`);
+      assert.ok(
+        metrics.budgets[resource].closureRelative < 0.001,
+        `${preset.id} ${resource} closure ${metrics.budgets[resource].closureRelative}`,
+      );
+    }
+    if (preset.id !== 'empty' && preset.id !== 'barren') {
+      assert.ok(metrics.plantCount > 10, `${preset.id} plants should not all die`);
+    }
+    for (const plant of engine.plants) {
+      assert.ok(Number.isFinite(plant.health) && plant.health > 0 && plant.health <= 1);
+      assert.ok(Number.isFinite(plant.biomass) && plant.biomass >= 0);
+    }
+  }
+});
+
+test('snapshot v2 persists the ledger and v1 snapshots migrate', () => {
+  const original = new TerrariumEngine('terrace', 'ledger-snapshot');
+  original.advanceFixedSteps(600);
+  const snapshot = original.serializeSnapshot();
+  assert.equal(snapshot.version, 2);
+  assert.ok(snapshot.ledger);
+
+  const restored = new TerrariumEngine('empty', 'unrelated');
+  restored.restoreSnapshot(JSON.stringify(snapshot));
+  assert.deepEqual(restored.ledger, original.ledger);
+  assert.ok(restored.plants.every((p) => Number.isFinite(p.biomass) && Number.isFinite(p.lifespan)));
+
+  // Simulate a v1 snapshot: no ledger, plants without the new fields.
+  const v1 = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  v1.version = 1;
+  delete v1.ledger;
+  const entities = v1.entities as Record<string, Array<Record<string, unknown>>>;
+  for (const plant of entities.plants) {
+    delete plant.biomass;
+    delete plant.nutrientStore;
+    delete plant.lifespan;
+    delete plant.stress;
+    delete plant.stressExposure;
+  }
+  const migrated = new TerrariumEngine('basin', 'also-unrelated');
+  migrated.restoreSnapshot(JSON.stringify(v1));
+  assert.ok(migrated.plants.length > 0);
+  assert.ok(migrated.plants.every((p) => Number.isFinite(p.biomass) && p.biomass > 0));
+  assert.ok(migrated.plants.every((p) => Number.isFinite(p.lifespan) && p.stressExposure));
+  const metrics = migrated.computeMetrics();
+  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+    assert.ok(Math.abs(metrics.budgets[resource].closureError) < 0.01, 'fresh ledger starts closed');
+  }
+  migrated.advanceFixedSteps(300);
+  assert.ok(migrated.computeMetrics().budgets.water.closureRelative < 0.001);
+});
+
+test('empty world defaults maximise substrate creation and preset switching restores defaults', () => {
+  const engine = new TerrariumEngine('empty', 'empty-defaults');
+  assert.deepEqual({ ...engine.params, timeScale: 1 }, { ...EMPTY_WORLD_PARAMS, timeScale: 1 });
+  assert.deepEqual(presetParams('empty'), EMPTY_WORLD_PARAMS);
+  assert.deepEqual(presetParams('basin'), DEFAULT_PARAMS);
+
+  // User slider changes survive until a preset (re)selection...
+  engine.params.rainfall = 12;
+  engine.loadPreset('basin', 'empty-defaults');
+  assert.equal(engine.params.rainfall, DEFAULT_PARAMS.rainfall, 'leaving Empty restores global defaults');
+  assert.equal(engine.params.sedimentFlux, DEFAULT_PARAMS.sedimentFlux);
+  engine.loadPreset('empty', 'empty-defaults');
+  assert.equal(engine.params.rainfall, EMPTY_WORLD_PARAMS.rainfall, 'reselecting Empty restores tuned defaults');
+  assert.equal(engine.params.sedimentFlux, 100);
+
+  // Substrate accrual: tuned defaults vs global defaults vs old inert empty.
+  for (const seed of ['substrate-a', 'substrate-b']) {
+    const tuned = new TerrariumEngine('empty', seed);
+    tuned.advanceFixedSteps(1200);
+    const global = new TerrariumEngine('empty', seed);
+    Object.assign(global.params, DEFAULT_PARAMS);
+    global.advanceFixedSteps(1200);
+    const inert = new TerrariumEngine('empty', seed);
+    Object.assign(inert.params, { ...DEFAULT_PARAMS, rainfall: 0, sedimentFlux: 0 });
+    inert.advanceFixedSteps(1200);
+    assert.equal(soilCells(inert), 0, 'old inert empty creates no substrate');
+    assert.ok(
+      soilCells(tuned) > soilCells(global) * 2.5,
+      `tuned empty (${soilCells(tuned)}) should far outpace global defaults (${soilCells(global)})`,
+    );
+    // Sediment/rain in Empty are accounted external inputs.
+    const fluxes = tuned.computeMetrics().budgetFluxes;
+    assert.ok((fluxes['carbon.sedimentInput'] ?? 0) > 0);
+    assert.ok((fluxes['water.rain'] ?? 0) > 0);
+  }
+});
+
+test('worms are smaller and more plentiful; trees grow larger for longer', () => {
+  assert.ok(SCALE.worm < 0.72, 'worm scale decreased from 0.72');
+  assert.ok(SCALE.tree > 0.72, 'tree scale increased from 0.72');
+
+  const basin = new TerrariumEngine('basin', 'worm-tree-check');
+  assert.ok(basin.worms.length >= 35, `basin worms ${basin.worms.length} (was 10)`);
+  const terrace = new TerrariumEngine('terrace', 'worm-tree-check');
+  assert.ok(terrace.worms.length >= 20, `terrace worms ${terrace.worms.length} (was 3)`);
+  const oldgrowth = new TerrariumEngine('oldgrowth', 'worm-tree-check');
+  assert.ok(oldgrowth.worms.length >= 38, `oldgrowth worms ${oldgrowth.worms.length} (was 6)`);
+
+  const bySpecies = (species: string) =>
+    basin.worms.filter((w) => w.species === species).map((w) => w.thickness);
+  const night = bySpecies('nightcrawler');
+  const red = bySpecies('red_wiggler');
+  const pot = bySpecies('pot_worm');
+  assert.ok(night.length > 0 && red.length > 0 && pot.length > 0);
+  assert.ok(Math.max(...night) < 1.0, 'nightcrawlers are thinner than before');
+  assert.ok(Math.min(...night) > Math.max(...red), 'species size hierarchy preserved');
+  assert.ok(Math.min(...red) > Math.max(...pot), 'species size hierarchy preserved');
+
+  const oak = oldgrowth.plants.find((p) => p.species === 'oak');
+  const pine = oldgrowth.plants.find((p) => p.species === 'pine');
+  const willow = oldgrowth.plants.find((p) => p.species === 'willow');
+  assert.ok(oak && pine && willow);
+  assert.ok(oak.maxNodes > 78 && pine.maxNodes > 68 && willow.maxNodes > 76, 'tree node budgets raised');
+  const oakNodesBefore = oak.nodes.length;
+  oldgrowth.advanceFixedSteps(3600);
+  const oakAfter = oldgrowth.plants.find((p) => p.id === oak.id);
+  assert.ok(oakAfter, 'oak survives a benign run');
+  assert.ok(oakAfter.nodes.length > oakNodesBefore, 'oak keeps growing');
+  assert.ok(
+    oakAfter.nodes.length > 78,
+    `oak nodes ${oakAfter.nodes.length} exceed the old 78-node cap`,
+  );
+  const trunk = Math.max(...oakAfter.nodes.filter((n) => n.kind === 'stem').map((n) => n.thickness));
+  assert.ok(trunk > 3, 'trunk thickens with age');
 });

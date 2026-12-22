@@ -1,4 +1,4 @@
-import type { TerrariumEngine } from './engine';
+import { MAX_COCOONS, MAX_WORMS, type TerrariumEngine } from './engine';
 import { Material } from './types';
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -20,6 +20,10 @@ function lerp(a: number, b: number, t: number): number {
  * - Amphibious & avian predators: marsh frogs (tongue snap) & robins (hopping/flying)
  * - Apex marsupial predator: quoll
  */
+// Nearest-prey/mate scans below prefilter on |dx|/|dy| before calling
+// Math.hypot: hypot(dx, dy) >= max(|dx|, |dy|), so a candidate whose
+// axis offset already reaches the current best distance can never be
+// strictly nearer. Scan order, tie-breaking and RNG calls are unchanged.
 export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
   const W = engine.width;
   const H = engine.height;
@@ -42,14 +46,18 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (engine.material[ci] !== Material.Air && engine.material[ci] !== Material.Bedrock) {
       const food = engine.organic[ci];
       w.energy = clamp(w.energy + (food * 0.09 - 0.012) * dt, 0.08, 1.35);
-      engine.burrowField[ci] = Math.min(1, engine.burrowField[ci] + dt * (w.species === 'nightcrawler' ? 0.9 : 0.45));
-      engine.compaction[ci] = Math.max(0.06, engine.compaction[ci] - dt * (w.species === 'nightcrawler' ? 0.18 : 0.09) * wormMul);
-      engine.organic[ci] = clamp(engine.organic[ci] + dt * 0.03 * wormMul, 0, 1);
-      engine.nutrients[ci] = clamp(engine.nutrients[ci] + dt * (w.species === 'red_wiggler' ? 0.07 : 0.045) * wormMul, 0, 1);
+      // Smaller worms: per-worm burrowing/feeding effects are roughly
+      // halved, so a several-times-larger population mixes soil faster
+      // overall without instantly homogenising it. Feeding consumes
+      // organic matter and returns castings + mineralised nutrients.
+      engine.burrowField[ci] = Math.min(1, engine.burrowField[ci] + dt * (w.species === 'nightcrawler' ? 0.42 : 0.22));
+      engine.compaction[ci] = Math.max(0.06, engine.compaction[ci] - dt * (w.species === 'nightcrawler' ? 0.085 : 0.045) * wormMul);
+      const bite = dt * 0.0035 * wormMul * (w.species === 'nightcrawler' ? 1.3 : w.species === 'red_wiggler' ? 1 : 0.6);
+      engine.faunaSoilExchange(ci, bite, bite * 0.72, bite * (w.species === 'red_wiggler' ? 0.5 : 0.38));
     }
 
     // Lifecycle transitions: Juvenile -> Adult -> Clitellate -> Mating -> Cocoon
-    const matureAge = w.species === 'pot_worm' ? 14 : w.species === 'red_wiggler' ? 24 : 34;
+    const matureAge = w.species === 'pot_worm' ? 12 : w.species === 'red_wiggler' ? 20 : 30;
     if (w.stage === 'Juvenile' && w.age > matureAge * 0.45 && w.energy > 0.5) {
       w.stage = 'Adult';
     } else if (w.stage === 'Adult' && w.age > matureAge && w.energy > 0.65 && w.reproTimer <= 0) {
@@ -57,14 +65,20 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     }
 
     let matingSpeedMul = 1;
-    if (w.stage === 'Clitellate' && w.reproTimer <= 0 && engine.worms.length < 38) {
+    // Mate search is staggered by worm id so a large population does not
+    // run an O(n^2) partner scan on every fauna tick.
+    if (w.stage === 'Clitellate' && w.reproTimer <= 0 && engine.worms.length < 100 && (Math.floor(engine.simTime * 4) + w.id) % 4 === 0) {
       // Seek another nearby clitellate/mating worm of same species
       let partner: typeof w | null = null;
       let bestDist = 28;
       for (const other of engine.worms) {
         if (other.id === w.id || other.species !== w.species) continue;
         if (other.stage !== 'Clitellate' && other.stage !== 'Mating') continue;
-        const d = Math.hypot(other.segments[0].x - head.x, other.segments[0].y - head.y);
+        const dx = other.segments[0].x - head.x;
+        if (dx >= bestDist || dx <= -bestDist) continue;
+        const dy = other.segments[0].y - head.y;
+        if (dy >= bestDist || dy <= -bestDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < bestDist) {
           bestDist = d;
           partner = other;
@@ -90,19 +104,19 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       matingSpeedMul = 0.25;
       if (w.reproTimer <= 0) {
         // Deposit a golden-amber worm cocoon!
-        if (engine.wormCocoons.length < 28) {
+        if (engine.wormCocoons.length < MAX_COCOONS) {
           engine.wormCocoons.push({
             id: engine.nextFaunaId++,
             x: clamp(head.x, 6, W - 7),
             y: clamp(head.y, sy + 2, H - 10),
             species: w.species,
             incubation: 0,
-            duration: w.species === 'pot_worm' ? 12 : w.species === 'red_wiggler' ? 18 : 24,
+            duration: w.species === 'pot_worm' ? 10 : w.species === 'red_wiggler' ? 15 : 20,
           });
         }
         w.stage = 'Adult';
         w.mateId = null;
-        w.reproTimer = 28 + engine.rng.fauna.next() * 18;
+        w.reproTimer = 24 + engine.rng.fauna.next() * 18;
         w.energy = Math.max(0.45, w.energy - 0.28);
       }
     }
@@ -161,7 +175,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     const moisture = engine.moisture[engine.idx(gx, gy)];
     c.incubation += dt * (moisture > 0.28 ? 1.0 : 0.35);
     if (c.incubation >= c.duration) {
-      const hatchCount = c.species === 'pot_worm' ? 3 : 2;
+      const hatchCount = c.species === 'pot_worm' ? 4 : c.species === 'red_wiggler' ? 3 : 2;
       for (let h = 0; h < hatchCount; h++) {
         engine.spawnWormSpecies(c.x + (engine.rng.fauna.next() - 0.5) * 2.5, c.y + (engine.rng.fauna.next() - 0.5) * 1.5, c.species, 'Juvenile');
       }
@@ -189,7 +203,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
 
     for (let wi = 0; wi < engine.worms.length; wi++) {
       const w = engine.worms[wi];
-      const d = Math.hypot(w.segments[0].x - head.x, w.segments[0].y - head.y);
+      const dx = w.segments[0].x - head.x;
+      if (dx >= preyDist || dx <= -preyDist) continue;
+      const dy = w.segments[0].y - head.y;
+      if (dy >= preyDist || dy <= -preyDist) continue;
+      const d = Math.hypot(dx, dy);
       if (d < preyDist) {
         preyDist = d;
         preyX = w.segments[0].x;
@@ -200,7 +218,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (foundWormIdx === -1) {
       for (let si = 0; si < engine.slugs.length; si++) {
         const s = engine.slugs[si];
-        const d = Math.hypot(s.x - head.x, s.y - head.y);
+        const dx = s.x - head.x;
+        if (dx >= preyDist || dx <= -preyDist) continue;
+        const dy = s.y - head.y;
+        if (dy >= preyDist || dy <= -preyDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < preyDist) {
           preyDist = d;
           preyX = s.x;
@@ -212,7 +234,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (foundWormIdx === -1 && foundSlugIdx === -1) {
       for (let si = 0; si < engine.snails.length; si++) {
         const s = engine.snails[si];
-        const d = Math.hypot(s.x - head.x, s.y - head.y);
+        const dx = s.x - head.x;
+        if (dx >= preyDist || dx <= -preyDist) continue;
+        const dy = s.y - head.y;
+        if (dy >= preyDist || dy <= -preyDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < preyDist) {
           preyDist = d;
           preyX = s.x;
@@ -225,10 +251,10 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (foundWormIdx !== -1 || foundSlugIdx !== -1 || foundSnailIdx !== -1) {
       const toPrey = Math.atan2(preyY - head.y, preyX - head.x);
       f.angle = lerp(f.angle, toPrey, dt * 3.8);
-      if (preyDist < 3.0) {
+      if (preyDist < 3.0 && f.energy < 1.15) {
         if (foundWormIdx !== -1) {
           engine.worms.splice(foundWormIdx, 1);
-          f.energy = Math.min(1.5, f.energy + 0.55);
+          f.energy = Math.min(1.5, f.energy + 0.26);
         } else if (foundSlugIdx !== -1) {
           engine.slugs.splice(foundSlugIdx, 1);
           f.energy = Math.min(1.5, f.energy + 0.48);
@@ -328,7 +354,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if ((a.kind === 'woodlouse' || a.kind === 'millipede') && a.rolled <= 0.1) {
       for (const pred of engine.arthropods) {
         if (pred.kind === 'centipede' || pred.kind === 'spider' || pred.kind === 'ground_beetle') {
-          if (Math.hypot(pred.x - a.x, pred.y - a.y) < 9) {
+          const dx = pred.x - a.x;
+          const dy = pred.y - a.y;
+          if (dx > -9 && dx < 9 && dy > -9 && dy < 9 && Math.hypot(dx, dy) < 9) {
             a.rolled = 1.6;
             break;
           }
@@ -352,11 +380,17 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       if (engine.material[ci] !== Material.Air && engine.material[ci] !== Material.Bedrock) {
         engine.burrowField[ci] = Math.min(1, engine.burrowField[ci] + dt * 0.28);
         engine.compaction[ci] = Math.max(0.08, engine.compaction[ci] - dt * 0.08);
-        engine.nutrients[ci] = clamp(engine.nutrients[ci] + dt * 0.025, 0, 1);
+        engine.faunaSoilExchange(ci, dt * 0.0022, dt * 0.0012, dt * 0.0011);
         a.energy = Math.min(1.2, a.energy + dt * 0.015);
       }
       // Occasional colony growth
-      if (a.role === 'worker' && a.energy > 1.05 && engine.arthropods.filter((x) => x.kind === 'termite').length < 28 && engine.rng.fauna.next() < 0.01 * dt) {
+      let termiteCount = 0;
+      if (a.role === 'worker' && a.energy > 1.05) {
+        for (const x of engine.arthropods) {
+          if (x.kind === 'termite' && ++termiteCount >= 28) break;
+        }
+      }
+      if (a.role === 'worker' && a.energy > 1.05 && termiteCount < 28 && engine.rng.fauna.next() < 0.01 * dt) {
         a.energy = 0.65;
         engine.spawnArthropod(a.x + (engine.rng.fauna.next() - 0.5) * 4, a.y + (engine.rng.fauna.next() - 0.5) * 2, 'termite');
       }
@@ -375,7 +409,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       if (a.kind === 'centipede' || a.kind === 'spider') {
         for (let si = 0; si < engine.springtails.length; si++) {
           const s = engine.springtails[si];
-          const d = Math.hypot(s.x - a.x, s.y - a.y);
+          const dx = s.x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = s.y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'springtail';
@@ -391,7 +429,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
               ? o.kind === 'termite' || o.kind === 'cockroach' || (o.kind === 'woodlouse' && o.rolled <= 0.1)
               : o.kind === 'termite' || o.kind === 'cockroach' || o.kind === 'woodlouse' || o.kind === 'centipede';
           if (!edible) continue;
-          const d = Math.hypot(o.x - a.x, o.y - a.y);
+          const dx = o.x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = o.y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'arthropod';
@@ -403,7 +445,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           for (let wi = 0; wi < engine.worms.length; wi++) {
             const w = engine.worms[wi];
             if (w.species !== 'pot_worm' && w.stage !== 'Juvenile') continue;
-            const d = Math.hypot(w.segments[0].x - a.x, w.segments[0].y - a.y);
+            const dx = w.segments[0].x - a.x;
+            if (dx >= bestDist || dx <= -bestDist) continue;
+            const dy = w.segments[0].y - a.y;
+            if (dy >= bestDist || dy <= -bestDist) continue;
+            const d = Math.hypot(dx, dy);
             if (d < bestDist) {
               bestDist = d;
               preyType = 'worm';
@@ -414,7 +460,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
       } else if (a.kind === 'ground_beetle') {
         for (let si = 0; si < engine.slugs.length; si++) {
-          const d = Math.hypot(engine.slugs[si].x - a.x, engine.slugs[si].y - a.y);
+          const dx = engine.slugs[si].x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = engine.slugs[si].y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'slug';
@@ -423,7 +473,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           }
         }
         for (let si = 0; si < engine.snails.length; si++) {
-          const d = Math.hypot(engine.snails[si].x - a.x, engine.snails[si].y - a.y);
+          const dx = engine.snails[si].x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = engine.snails[si].y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'snail';
@@ -432,7 +486,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           }
         }
         for (let ci = 0; ci < engine.wormCocoons.length; ci++) {
-          const d = Math.hypot(engine.wormCocoons[ci].x - a.x, engine.wormCocoons[ci].y - a.y);
+          const dx = engine.wormCocoons[ci].x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = engine.wormCocoons[ci].y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'cocoon';
@@ -445,7 +503,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           const o = engine.arthropods[ai];
           if (o.kind !== 'cockroach' && o.kind !== 'termite' && o.kind !== 'woodlouse') continue;
           if (o.kind === 'woodlouse' && o.rolled > 0.2) continue;
-          const d = Math.hypot(o.x - a.x, o.y - a.y);
+          const dx = o.x - a.x;
+          if (dx >= bestDist || dx <= -bestDist) continue;
+          const dy = o.y - a.y;
+          if (dy >= bestDist || dy <= -bestDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
             preyType = 'arthropod';
@@ -455,6 +517,10 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
       }
 
+      if (preyType === null) {
+        // No prey in range: don't rescan the whole fauna every tick.
+        a.huntCooldown = Math.max(a.huntCooldown, 0.4);
+      }
       if (preyType !== null && preyIdx >= 0) {
         targetDir = px >= a.x ? 1 : -1;
         speedMul = 1.45;
@@ -473,13 +539,13 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
             a.energy = Math.min(1.4, a.energy + 0.35);
           } else if (preyType === 'worm') {
             engine.worms.splice(preyIdx, 1);
-            a.energy = Math.min(1.4, a.energy + 0.45);
+            a.energy = Math.min(1.4, a.energy + 0.22);
           } else if (preyType === 'arthropod') {
             engine.arthropods.splice(preyIdx, 1);
             if (preyIdx < i) i--;
             a.energy = Math.min(1.4, a.energy + 0.42);
           }
-          a.huntCooldown = 7 + engine.rng.fauna.next() * 6;
+          a.huntCooldown = 13 + engine.rng.fauna.next() * 10;
         }
       }
     } else {
@@ -489,7 +555,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       const ci = engine.idx(gx, clamp(Math.floor(engine.surfaceY[gx]), 0, H - 1));
       if (engine.material[ci] === Material.Litter || engine.organic[ci] > 0.25) {
         a.energy = Math.min(1.2, a.energy + dt * 0.018);
-        engine.nutrients[ci] = clamp(engine.nutrients[ci] + dt * 0.015, 0, 1);
+        engine.faunaSoilExchange(ci, dt * 0.0016, dt * 0.0009, dt * 0.0008);
       }
     }
 
@@ -524,7 +590,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
 
       for (let wi = 0; wi < engine.worms.length; wi++) {
         const w = engine.worms[wi];
-        const d = Math.hypot(w.segments[0].x - m.x, w.segments[0].y - m.y);
+        const dx = w.segments[0].x - m.x;
+        if (dx >= foundPreyDist || dx <= -foundPreyDist) continue;
+        const dy = w.segments[0].y - m.y;
+        if (dy >= foundPreyDist || dy <= -foundPreyDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < foundPreyDist) {
           foundPreyDist = d;
           preyWorm = wi;
@@ -536,7 +606,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         for (let ai = 0; ai < engine.arthropods.length; ai++) {
           const ar = engine.arthropods[ai];
           if (ar.kind !== 'termite' && ar.kind !== 'millipede' && ar.kind !== 'centipede') continue;
-          const d = Math.hypot(ar.x - m.x, ar.y - m.y);
+          const dx = ar.x - m.x;
+          if (dx >= foundPreyDist || dx <= -foundPreyDist) continue;
+          const dy = ar.y - m.y;
+          if (dy >= foundPreyDist || dy <= -foundPreyDist) continue;
+          const d = Math.hypot(dx, dy);
           if (d < foundPreyDist) {
             foundPreyDist = d;
             preyArt = ai;
@@ -549,10 +623,10 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       if (preyWorm !== -1 || preyArt !== -1) {
         const toP = Math.atan2(targetY - m.y, targetX - m.x);
         m.angle = lerp(m.angle, toP, dt * 3.0);
-        if (foundPreyDist < 4.5) {
+        if (foundPreyDist < 4.5 && m.energy < 1.08) {
           if (preyWorm !== -1) {
             engine.worms.splice(preyWorm, 1);
-            m.energy = Math.min(1.4, m.energy + 0.35);
+            m.energy = Math.min(1.4, m.energy + 0.18);
           } else if (preyArt !== -1) {
             engine.arthropods.splice(preyArt, 1);
             m.energy = Math.min(1.4, m.energy + 0.3);
@@ -600,7 +674,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       m.scatTimer -= dt;
       // Retreat to burrow if a quoll is close
       for (const pred of engine.mammals) {
-        if (pred.kind === 'quoll' && Math.hypot(pred.x - m.x, pred.y - m.y) < 18) {
+        const dx = pred.x - m.x;
+        const dy = pred.y - m.y;
+        if (pred.kind === 'quoll' && dx > -18 && dx < 18 && dy > -18 && dy < 18 && Math.hypot(dx, dy) < 18) {
           m.state = 'flee';
           m.stateTimer = 4;
         }
@@ -646,8 +722,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           });
           // Enrich soil beneath cubic scat
           const ci = engine.idx(clamp(Math.floor(m.x), 0, W - 1), clamp(Math.floor(sy), 0, H - 1));
-          engine.organic[ci] = clamp(engine.organic[ci] + 0.12, 0, 1);
-          engine.nutrients[ci] = clamp(engine.nutrients[ci] + 0.1, 0, 1);
+          engine.faunaDeposit(ci, 0.12, 0.1);
         }
 
         if (m.stateTimer <= 0) {
@@ -675,7 +750,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       let preyIdx = -1;
 
       for (let fi = 0; fi < engine.frogs.length; fi++) {
-        const d = Math.hypot(engine.frogs[fi].x - m.x, engine.frogs[fi].y - m.y);
+        const dx = engine.frogs[fi].x - m.x;
+        if (dx >= bestDist || dx <= -bestDist) continue;
+        const dy = engine.frogs[fi].y - m.y;
+        if (dy >= bestDist || dy <= -bestDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < bestDist && !engine.frogs[fi].inWater) {
           bestDist = d;
           preyKind = 'frog';
@@ -686,7 +765,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       for (let ri = 0; ri < engine.robins.length; ri++) {
         const r = engine.robins[ri];
         if (r.state === 'fly' || r.state === 'perch') continue;
-        const d = Math.hypot(r.x - m.x, r.y - m.y);
+        const dx = r.x - m.x;
+        if (dx >= bestDist || dx <= -bestDist) continue;
+        const dy = r.y - m.y;
+        if (dy >= bestDist || dy <= -bestDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < bestDist) {
           bestDist = d;
           preyKind = 'robin';
@@ -695,7 +778,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
       }
       for (let si = 0; si < engine.snails.length; si++) {
-        const d = Math.hypot(engine.snails[si].x - m.x, engine.snails[si].y - m.y);
+        const dx = engine.snails[si].x - m.x;
+        if (dx >= bestDist || dx <= -bestDist) continue;
+        const dy = engine.snails[si].y - m.y;
+        if (dy >= bestDist || dy <= -bestDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < bestDist) {
           bestDist = d;
           preyKind = 'snail';
@@ -706,7 +793,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       for (let ai = 0; ai < engine.arthropods.length; ai++) {
         const o = engine.arthropods[ai];
         if (o.underground || (o.kind !== 'cockroach' && o.kind !== 'ground_beetle' && o.kind !== 'centipede' && o.kind !== 'spider' && o.kind !== 'millipede')) continue;
-        const d = Math.hypot(o.x - m.x, o.y - m.y);
+        const dx = o.x - m.x;
+        if (dx >= bestDist || dx <= -bestDist) continue;
+        const dy = o.y - m.y;
+        if (dy >= bestDist || dy <= -bestDist) continue;
+        const d = Math.hypot(dx, dy);
         if (d < bestDist) {
           bestDist = d;
           preyKind = 'arthropod';
@@ -769,8 +860,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (sc.age > 45) {
       const gx = clamp(Math.floor(sc.x), 0, W - 1);
       const ci = engine.idx(gx, clamp(Math.floor(sc.y), 0, H - 1));
-      engine.organic[ci] = clamp(engine.organic[ci] + 0.08, 0, 1);
-      engine.nutrients[ci] = clamp(engine.nutrients[ci] + 0.08, 0, 1);
+      engine.faunaDeposit(ci, 0.08, 0.08);
       engine.wombatScats.splice(i, 1);
     }
   }
@@ -791,7 +881,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       let hit = false;
       for (let si = 0; si < engine.springtails.length && !hit; si++) {
         const s = engine.springtails[si];
-        if (Math.hypot(s.x - fr.x, s.y - fr.y) < 11) {
+        const dx = s.x - fr.x;
+        const dy = s.y - fr.y;
+        if (dx > -11 && dx < 11 && dy > -11 && dy < 11 && Math.hypot(dx, dy) < 11) {
           fr.tongueX = s.x;
           fr.tongueY = s.y;
           fr.tongueTimer = 0.25;
@@ -802,7 +894,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       for (let pi = 0; pi < engine.pondCritters.length && !hit; pi++) {
         const p = engine.pondCritters[pi];
         if (p.kind !== 'strider') continue;
-        if (Math.hypot(p.x - fr.x, p.y - fr.y) < 12) {
+        const dx = p.x - fr.x;
+        const dy = p.y - fr.y;
+        if (dx > -12 && dx < 12 && dy > -12 && dy < 12 && Math.hypot(dx, dy) < 12) {
           fr.tongueX = p.x;
           fr.tongueY = p.y;
           fr.tongueTimer = 0.25;
@@ -812,7 +906,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       }
       for (let ai = 0; ai < engine.arthropods.length && !hit; ai++) {
         const ar = engine.arthropods[ai];
-        if (ar.underground || Math.hypot(ar.x - fr.x, ar.y - fr.y) > 10) continue;
+        const dx = ar.x - fr.x;
+        const dy = ar.y - fr.y;
+        if (ar.underground || dx > 10 || dx < -10 || dy > 10 || dy < -10 || Math.hypot(dx, dy) > 10) continue;
         fr.tongueX = ar.x;
         fr.tongueY = ar.y;
         fr.tongueTimer = 0.25;
@@ -882,10 +978,12 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       r.y = engine.surfaceY[clamp(Math.floor(r.x), 0, W - 1)];
 
       // Peck for nearby prey
-      if (engine.rng.fauna.next() < 0.8 * dt) {
+      if (engine.rng.fauna.next() < 0.18 * dt) {
         for (let ai = 0; ai < engine.arthropods.length; ai++) {
           const ar = engine.arthropods[ai];
-          if (ar.underground || Math.hypot(ar.x - r.x, ar.y - r.y) > 7) continue;
+          const dx = ar.x - r.x;
+          const dy = ar.y - r.y;
+          if (ar.underground || dx > 7 || dx < -7 || dy > 7 || dy < -7 || Math.hypot(dx, dy) > 7) continue;
           engine.arthropods.splice(ai, 1);
           r.state = 'peck';
           r.stateTimer = 0.7;
@@ -893,7 +991,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
         if (r.state !== 'peck') {
           for (let si = 0; si < engine.slugs.length; si++) {
-            if (Math.hypot(engine.slugs[si].x - r.x, engine.slugs[si].y - r.y) < 6) {
+            const dx = engine.slugs[si].x - r.x;
+            const dy = engine.slugs[si].y - r.y;
+            if (dx > -6 && dx < 6 && dy > -6 && dy < 6 && Math.hypot(dx, dy) < 6) {
               engine.slugs.splice(si, 1);
               r.state = 'peck';
               r.stateTimer = 0.7;
@@ -926,7 +1026,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
   // -------- 9. GENTLE ECOLOGICAL REPLENISHMENT --------
   // Keeps dynamic trophic cycles lively after predation events (disabled in Empty World)
   if (engine.preset !== 'empty') {
-    if (engine.worms.length < 4 && engine.rng.fauna.next() < 0.08 * dt) {
+    if (engine.worms.length < 45 && engine.rng.fauna.next() < 0.4 * dt) {
       const x = 20 + engine.rng.fauna.next() * (W - 40);
       engine.spawnWormSpecies(x, engine.surfaceY[Math.floor(x)] + 7, 'red_wiggler', 'Adult');
     }

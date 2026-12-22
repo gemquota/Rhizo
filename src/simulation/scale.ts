@@ -15,10 +15,15 @@ import type { PlantSpecies } from './types';
  * thickness, spacing, reach) and renderer drawing both use them, so entities
  * do not merely look smaller while behaving huge. Tiny fauna keep minimum
  * readable stroke/dot sizes in the renderers.
+ *
+ * Tranche 2 adjustments: worms are much smaller (0.72 -> 0.46) and far more
+ * numerous, while trees are larger (0.72 -> 0.88) with many more nodes and a
+ * longer growth period, so mature canopies dominate the cross-section again
+ * without routinely clipping its top.
  */
 export const SCALE = {
   /** Trees: still the largest organisms, but with breathing room. */
-  tree: 0.72,
+  tree: 0.88,
   /** Shrubs, berry bushes, vines, agave. */
   understory: 0.62,
   /** Ferns and wildflowers. */
@@ -28,7 +33,7 @@ export const SCALE = {
   /** Reeds, anubias, water lilies. */
   aquatic: 0.62,
   /** Root segment length/thickness relative to before. */
-  root: 0.78,
+  root: 0.92,
   /** Mushroom height and cap radius. */
   mushroom: 0.68,
   /** Hypha thickness (lengths are network geometry, kept for coverage). */
@@ -42,7 +47,7 @@ export const SCALE = {
   /** Slugs, snails, flatworms. */
   mollusk: 0.65,
   /** Earthworm segment spacing and thickness. */
-  worm: 0.72,
+  worm: 0.46,
   /** Springtails, pond critters, pollinators. */
   microfauna: 0.7,
   /** Rain streaks. */

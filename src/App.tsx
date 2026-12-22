@@ -12,6 +12,7 @@ import {
   GRID_W,
   Material,
   PRESETS,
+  presetParams,
   PlantSpecies,
   PresetId,
   ProbeReading,
@@ -117,6 +118,17 @@ const INITIAL_METRICS: SimMetrics = {
   surfaceWaterVol: 0,
   sedimentAccrued: 0,
   ecosystemPhase: 'Colonizing',
+  budgets: {
+    water: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+    carbon: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+    nutrients: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+    biomass: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+  },
+  budgetFluxes: {},
+  plantDeaths: 0,
+  plantDeathsByCause: { drought: 0, starvation: 0, senescence: 0 },
+  avgPlantHealth: 1,
+  totalBiomass: 0,
 };
 
 const DEFAULT_CAMERA: CameraState = {
@@ -178,10 +190,14 @@ function readUrlWorldState(): UrlWorldState {
   }
 }
 
-function encodeParamsForUrl(params: SimParams): string | null {
+function encodeParamsForUrl(params: SimParams, preset: PresetId): string | null {
+  // Diffs are against the preset's own defaults, so an untouched Empty
+  // World (with its substrate-creation tuning) needs no encoded params,
+  // while explicit slider changes still travel in the link.
+  const base = presetParams(preset);
   const diff: Partial<SimParams> = {};
   for (const key of Object.keys(DEFAULT_PARAMS) as Array<keyof SimParams>) {
-    if (params[key] !== DEFAULT_PARAMS[key]) diff[key] = params[key];
+    if (params[key] !== base[key]) diff[key] = params[key];
   }
   if (Object.keys(diff).length === 0) return null;
   return btoa(JSON.stringify(diff)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -203,9 +219,8 @@ export default function App() {
   });
   const [params, setParams] = useState<SimParams>(() => {
     const url = readUrlWorldState();
-    const empty = (url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin')) === 'empty';
-    const base = empty && !url.preset ? { ...DEFAULT_PARAMS, rainfall: 0, sedimentFlux: 0 } : { ...DEFAULT_PARAMS };
-    return { ...base, ...url.params };
+    const initialPreset = url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin');
+    return { ...presetParams(initialPreset), ...url.params };
   });
   const [layer, setLayer] = useState<ViewLayer>('natural');
   const [tool, setTool] = useState<BrushTool>('inspect');
@@ -295,10 +310,6 @@ export default function App() {
     const url = readUrlWorldState();
     const initialPreset: PresetId = url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin');
     const engine = new TerrariumEngine(initialPreset, url.seed);
-    if (initialPreset === 'empty' && !url.preset) {
-      engine.params.rainfall = 0;
-      engine.params.sedimentFlux = 0;
-    }
     Object.assign(engine.params, url.params);
     const renderer = new TerrariumRenderer();
     engineRef.current = engine;
@@ -428,20 +439,11 @@ export default function App() {
     setPreset(id);
     const engine = engineRef.current;
     if (engine) {
-      if (id === 'empty') {
-        engine.params.rainfall = 0;
-        engine.params.sedimentFlux = 0;
-        setParams((prev) => ({ ...prev, rainfall: 0, sedimentFlux: 0 }));
-      } else if (engine.params.rainfall === 0 && engine.params.sedimentFlux === 0) {
-        engine.params.rainfall = DEFAULT_PARAMS.rainfall;
-        engine.params.sedimentFlux = DEFAULT_PARAMS.sedimentFlux;
-        setParams((prev) => ({
-          ...prev,
-          rainfall: DEFAULT_PARAMS.rainfall,
-          sedimentFlux: DEFAULT_PARAMS.sedimentFlux,
-        }));
-      }
+      // loadPreset restores the preset's default parameters (Empty World
+      // gets its substrate-creation tuning; leaving Empty restores the
+      // global defaults), preserving playback speed.
       engine.loadPreset(id, seed);
+      setParams({ ...engine.params });
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
@@ -463,6 +465,7 @@ export default function App() {
     const engine = engineRef.current;
     if (engine) {
       engine.loadPreset(preset, seed);
+      setParams({ ...engine.params });
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
@@ -512,7 +515,7 @@ export default function App() {
     const url = new URL(window.location.href);
     url.searchParams.set('seed', seed);
     url.searchParams.set('preset', preset);
-    const encoded = encodeParamsForUrl(params);
+    const encoded = encodeParamsForUrl(params, preset);
     if (encoded) url.searchParams.set('p', encoded);
     else url.searchParams.delete('p');
     window.history.replaceState(null, '', url.toString());

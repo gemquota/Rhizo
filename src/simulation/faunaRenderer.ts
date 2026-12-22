@@ -58,7 +58,8 @@ export function renderEcosystemFauna(
   for (const w of engine.worms) {
     if (w.segments.length < 2) continue;
     const stageScale = w.stage === 'Juvenile' ? 0.68 : 1.0;
-    const thick = w.thickness * s * stageScale;
+    // Minimum readable radius at default zoom despite the smaller worms.
+    const thick = Math.max(0.52, w.thickness * s * stageScale);
 
     // Dark burrow halo
     ctx.beginPath();

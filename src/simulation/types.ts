@@ -184,6 +184,67 @@ export const DEFAULT_PARAMS: SimParams = {
   litterShedding: 48,
 };
 
+/**
+ * Per-preset default parameters. Every preset uses DEFAULT_PARAMS except
+ * Empty World, whose defaults are tuned (see README) to maximise substrate
+ * creation from bare bedrock: heavy sediment supply, enough rain to wet and
+ * weather it without eroding it away, and fast biological conversion of the
+ * new sediment into organic loam. Selecting a preset (or resetting it)
+ * restores that preset's defaults; slider changes made afterwards are kept
+ * until the next preset selection/reset and are what share links encode.
+ */
+export const EMPTY_WORLD_PARAMS: SimParams = {
+  ...DEFAULT_PARAMS,
+  // Tuned by headless experiments (see README): score = soil cells +
+  // 0.6*loam cells + 2*organic stock + moisture/plants terms, averaged
+  // over 5 seeds at 3,600 fixed steps and confirmed at 18,000 steps.
+  // Sediment supply is the dominant term; heavy rain with large drops,
+  // no evaporation/drainage losses and fast biology maximise wetting,
+  // colonisation and litter-derived substrate on top of it.
+  rainfall: 100,
+  raindropSize: 100,
+  cloudCover: 85,
+  wind: 10,
+  temperature: 35,
+  evaporation: 0,
+  sedimentFlux: 100,
+  erosionStrength: 0,
+  infiltrationRate: 100,
+  drainageRate: 0,
+  compactionRate: 0,
+  angleOfRepose: 20,
+  humusDecay: 100,
+  mineralWeathering: 100,
+  nutrientLeaching: 0,
+  oxygenation: 95,
+  rootStabilization: 100,
+  myceliumActivity: 100,
+  anastomosisRate: 90,
+  decompositionRate: 100,
+  fruitingRate: 85,
+  wormActivity: 100,
+  pollinatorDensity: 100,
+  sunlight: 75,
+  growthRate: 100,
+  branchingBias: 65,
+  phototropism: 70,
+  seedDispersal: 100,
+  litterShedding: 100,
+};
+
+export const PRESET_PARAMS: Record<PresetId, SimParams> = {
+  basin: DEFAULT_PARAMS,
+  terrace: DEFAULT_PARAMS,
+  barren: DEFAULT_PARAMS,
+  oldgrowth: DEFAULT_PARAMS,
+  empty: EMPTY_WORLD_PARAMS,
+};
+
+/** Fresh copy of a preset's default parameters. */
+export function presetParams(preset: PresetId): SimParams {
+  return { ...PRESET_PARAMS[preset] };
+}
+
 export interface RainDrop {
   x: number;
   y: number;
@@ -195,6 +256,8 @@ export interface RainDrop {
 }
 
 export interface SplashParticle {
+  /** Water carried by an eroded/depositing particle, in budget units. */
+  water?: number;
   x: number;
   y: number;
   vx: number;
@@ -328,8 +391,24 @@ export interface Plant {
   age: number;
   health: number;
   energy: number;
+  /** Stored water in budget units (1 = one saturated soil cell). */
   waterBuffer: number;
+  /** Stored nutrients in budget units, not yet built into tissue. */
   nutrientBuffer: number;
+  /** Living carbon biomass in budget units. */
+  biomass: number;
+  /** Nutrients already incorporated into tissue, returned on litterfall/death. */
+  nutrientStore: number;
+  /** Species lifespan in sim-seconds; senescence ramps up near it. */
+  lifespan: number;
+  /** Current combined stress, 0 (none) .. 1 (lethal if sustained). */
+  stress: number;
+  stressWater: number;
+  stressNutrient: number;
+  stressLight: number;
+  stressAge: number;
+  /** Cumulative stress exposure by cause, used to attribute death. */
+  stressExposure: { drought: number; starvation: number; senescence: number };
   mycorrhizalLinks: number;
   maturity: number;
   maxNodes: number;
@@ -604,6 +683,36 @@ export interface ProbeReading {
   burrow: number;
 }
 
+export type DeathCause = 'drought' | 'starvation' | 'senescence';
+
+/** Resources tracked by the closed-budget ledger. Biomass is the living
+ * plant-carbon subset of the carbon budget, tracked as its own sub-ledger. */
+export type BudgetResource = 'water' | 'carbon' | 'nutrients' | 'biomass';
+
+export interface ResourceBudgetMetrics {
+  /** Storage when the world was created/restored (budget units). */
+  initial: number;
+  /** Current storage, recomputed from the world state. */
+  storage: number;
+  /** Cumulative inputs from outside the tracked pools. */
+  input: number;
+  /** Cumulative outputs to outside the tracked pools. */
+  output: number;
+  /** storage - (initial + input - output); ~0 if the budget closes. */
+  closureError: number;
+  /** |closureError| relative to throughput (initial + input + output). */
+  closureRelative: number;
+}
+
+/** Serialisable ledger state persisted in snapshots. */
+export interface BudgetLedgerState {
+  initial: Record<BudgetResource, number>;
+  inputs: Record<BudgetResource, number>;
+  outputs: Record<BudgetResource, number>;
+  fluxes: Record<string, number>;
+  plantDeathsByCause: Record<DeathCause, number>;
+}
+
 export interface SimMetrics {
   elapsedYears: number;
   elapsedDays: number;
@@ -636,6 +745,15 @@ export interface SimMetrics {
   surfaceWaterVol: number;
   sedimentAccrued: number;
   ecosystemPhase: 'Bare Mineral' | 'Colonizing' | 'Developing' | 'Symbiotic' | 'Climax Canopy';
+  /** Closed resource budgets: storage, cumulative in/out and closure error. */
+  budgets: Record<BudgetResource, ResourceBudgetMetrics>;
+  /** Named cumulative fluxes, e.g. "water.rain", "carbon.decomposition". */
+  budgetFluxes: Record<string, number>;
+  plantDeaths: number;
+  plantDeathsByCause: Record<DeathCause, number>;
+  /** Mean health of living plants, 0..1 (1 when there are no plants). */
+  avgPlantHealth: number;
+  totalBiomass: number;
 }
 
 export interface PresetMeta {

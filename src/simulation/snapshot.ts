@@ -1,5 +1,5 @@
 import type { RngStreamStates } from './rng';
-import type { PresetId, SimParams } from './types';
+import type { BudgetLedgerState, PresetId, SimParams } from './types';
 
 /**
  * Versioned world snapshot format.
@@ -12,12 +12,14 @@ import type { PresetId, SimParams } from './types';
  * Entities (plants, hyphae, fauna, particles) are stored as plain JSON.
  */
 
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 2;
+/** Oldest snapshot version this build can still restore (migrated on load). */
+export const MIN_SNAPSHOT_VERSION = 1;
 export const SNAPSHOT_KIND = 'rhizosphere-snapshot';
 
 export interface WorldSnapshot {
   kind: typeof SNAPSHOT_KIND;
-  version: typeof SNAPSHOT_VERSION;
+  version: number;
   savedAt: string;
   seed: string;
   preset: PresetId;
@@ -67,6 +69,9 @@ export interface WorldSnapshot {
   surfaceWater: number[];
   rootStabilization: number[];
   entities: Record<string, unknown[]>;
+  /** Resource-budget ledger (v2+). Absent in v1 snapshots, which are
+   * migrated by starting a fresh ledger from the restored storage. */
+  ledger?: BudgetLedgerState;
 }
 
 export class SnapshotError extends Error {
@@ -160,8 +165,24 @@ export function parseSnapshot(input: string | unknown): WorldSnapshot {
   }
   if (!isRecord(data)) throw new SnapshotError('Snapshot is not an object');
   if (data.kind !== SNAPSHOT_KIND) throw new SnapshotError('File is not a Rhizosphere snapshot');
-  if (data.version !== SNAPSHOT_VERSION) {
-    throw new SnapshotError(`Unsupported snapshot version ${String(data.version)} (expected ${SNAPSHOT_VERSION})`);
+  if (
+    typeof data.version !== 'number' ||
+    data.version < MIN_SNAPSHOT_VERSION ||
+    data.version > SNAPSHOT_VERSION
+  ) {
+    throw new SnapshotError(
+      `Unsupported snapshot version ${String(data.version)} (expected ${MIN_SNAPSHOT_VERSION}..${SNAPSHOT_VERSION})`,
+    );
+  }
+  if (data.ledger !== undefined) {
+    if (!isRecord(data.ledger)) throw new SnapshotError('Snapshot budget ledger is corrupt');
+    for (const section of ['initial', 'inputs', 'outputs', 'fluxes', 'plantDeathsByCause'] as const) {
+      const record = data.ledger[section];
+      if (!isRecord(record)) throw new SnapshotError(`Snapshot budget ledger "${section}" is corrupt`);
+      for (const [key, value] of Object.entries(record)) {
+        requireFiniteNumber(value, `ledger.${section}.${key}`);
+      }
+    }
   }
   if (typeof data.seed !== 'string') throw new SnapshotError('Snapshot seed is missing');
   if (typeof data.preset !== 'string') throw new SnapshotError('Snapshot preset is missing');
