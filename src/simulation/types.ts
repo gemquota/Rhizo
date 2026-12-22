@@ -91,7 +91,7 @@ export const SPECIES_CATALOG: SpeciesInfo[] = [
 
 export type Season = 'Spring' | 'Summer' | 'Autumn' | 'Winter';
 
-export type PresetId = 'basin' | 'terrace' | 'barren' | 'oldgrowth' | 'empty';
+export type PresetId = 'basin' | 'terrace' | 'barren' | 'oldgrowth' | 'floodplain' | 'empty';
 
 export type MushroomVariant = 'bonnet' | 'chanterelle' | 'amanita' | 'morel' | 'coral' | 'bracket';
 
@@ -185,8 +185,8 @@ export const DEFAULT_PARAMS: SimParams = {
 };
 
 /**
- * Per-preset default parameters. Every preset uses DEFAULT_PARAMS except
- * Empty World, whose defaults are tuned (see README) to maximise substrate
+ * Per-preset default parameters. Most presets use DEFAULT_PARAMS; Empty
+ * World defaults are tuned (see README) to maximise substrate
  * creation from bare bedrock: heavy sediment supply, enough rain to wet and
  * weather it without eroding it away, and fast biological conversion of the
  * new sediment into organic loam. Selecting a preset (or resetting it)
@@ -232,11 +232,54 @@ export const EMPTY_WORLD_PARAMS: SimParams = {
   litterShedding: 100,
 };
 
+/**
+ * Flat Fertile Flooding defaults: constant strong sun (low cloud) and
+ * steady substantial rain over a flat, thin, rich topsoil. Erosion and
+ * sediment supply are kept low so the flat fertile layer is not stripped
+ * or buried; infiltration/drainage/evaporation are tuned so the plain
+ * stays wet between the periodic sheet-flood events (see FLOOD_CYCLE in
+ * engine.ts) without staying permanently drowned.
+ */
+export const FLOODPLAIN_PARAMS: SimParams = {
+  ...DEFAULT_PARAMS,
+  rainfall: 78,
+  raindropSize: 42,
+  cloudCover: 18,
+  wind: 6,
+  temperature: 72,
+  evaporation: 55,
+  sedimentFlux: 2,
+  erosionStrength: 5,
+  infiltrationRate: 72,
+  drainageRate: 48,
+  compactionRate: 22,
+  angleOfRepose: 35,
+  humusDecay: 62,
+  mineralWeathering: 55,
+  nutrientLeaching: 18,
+  targetPh: 66,
+  oxygenation: 78,
+  rootStabilization: 88,
+  myceliumActivity: 88,
+  anastomosisRate: 70,
+  decompositionRate: 72,
+  fruitingRate: 75,
+  wormActivity: 60,
+  pollinatorDensity: 80,
+  sunlight: 100,
+  growthRate: 68,
+  branchingBias: 60,
+  phototropism: 65,
+  seedDispersal: 38,
+  litterShedding: 35,
+};
+
 export const PRESET_PARAMS: Record<PresetId, SimParams> = {
   basin: DEFAULT_PARAMS,
   terrace: DEFAULT_PARAMS,
   barren: DEFAULT_PARAMS,
   oldgrowth: DEFAULT_PARAMS,
+  floodplain: FLOODPLAIN_PARAMS,
   empty: EMPTY_WORLD_PARAMS,
 };
 
@@ -743,6 +786,10 @@ export interface SimMetrics {
   avgNutrients: number;
   avgPh: number;
   surfaceWaterVol: number;
+  /** Mean surface-water depth per column, in cells. */
+  floodDepth: number;
+  /** Periodic flood state ('none' outside the floodplain preset). */
+  floodPhase: 'none' | 'low' | 'rising' | 'flooded' | 'receding';
   sedimentAccrued: number;
   ecosystemPhase: 'Bare Mineral' | 'Colonizing' | 'Developing' | 'Symbiotic' | 'Climax Canopy';
   /** Closed resource budgets: storage, cumulative in/out and closure error. */
@@ -782,6 +829,11 @@ export const PRESETS: PresetMeta[] = [
     id: 'oldgrowth',
     label: 'Old Growth',
     summary: 'Deep humus forest with towering varied canopies, shelf fungi, dense mycorrhizae, and rich pond life.',
+  },
+  {
+    id: 'floodplain',
+    label: 'Flat Fertile Flooding',
+    summary: 'Dead-flat floodplain demo: a thin rich topsoil under constant sun and rain, regular sheet-flood events, and a mixed forest of every tree type with reeds, fungi and floodplain fauna.',
   },
   {
     id: 'empty',

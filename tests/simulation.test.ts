@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { TerrariumEngine } from '../src/simulation/engine';
+import { FLOOD_CYCLE, TerrariumEngine } from '../src/simulation/engine';
 import { SeededRng } from '../src/simulation/rng';
 import { SnapshotError } from '../src/simulation/snapshot';
 import { PRESETS } from '../src/simulation/types';
@@ -207,7 +207,7 @@ test('entity scale calibration keeps the size hierarchy smaller overall', () => 
 });
 
 import { SCALE } from '../src/simulation/scale';
-import { DEFAULT_PARAMS, EMPTY_WORLD_PARAMS, Material, presetParams } from '../src/simulation/types';
+import { DEFAULT_PARAMS, EMPTY_WORLD_PARAMS, FLOODPLAIN_PARAMS, Material, presetParams } from '../src/simulation/types';
 
 function soilCells(engine: TerrariumEngine): number {
   let count = 0;
@@ -426,4 +426,109 @@ test('worms are smaller and more plentiful; trees grow larger for longer', () =>
   );
   const trunk = Math.max(...oakAfter.nodes.filter((n) => n.kind === 'stem').map((n) => n.thickness));
   assert.ok(trunk > 3, 'trunk thickens with age');
+});
+
+test('flat fertile flooding preset: flat thin rich soil, all trees, flood cycle', () => {
+  const engine = new TerrariumEngine('floodplain', 'flood-check');
+
+  // Constant sun and rain preset defaults.
+  assert.deepEqual(presetParams('floodplain'), FLOODPLAIN_PARAMS);
+  assert.equal(engine.params.sunlight, 100);
+  assert.ok(engine.params.rainfall >= 70, 'steady substantial rain');
+  assert.ok(engine.params.cloudCover <= 25, 'low cloud so sun reads as constant');
+  assert.ok(engine.params.erosionStrength <= 10, 'flat fertile layer is not stripped');
+
+  // Genuinely flat: identical surface height in every column.
+  const surfaces = [...engine.surfaceY];
+  assert.equal(Math.max(...surfaces) - Math.min(...surfaces), 0, 'surface is dead flat');
+
+  // Thin rich layer: 1 litter + 6 loam cells over sand/clay/bedrock.
+  const layers = new Map<Material, number>();
+  for (let y = 0; y < engine.height; y++) {
+    const mat = engine.material[engine.idx(160, y)] as Material;
+    if (mat !== Material.Air) layers.set(mat, (layers.get(mat) ?? 0) + 1);
+  }
+  assert.equal(layers.get(Material.Litter), 1);
+  assert.equal(layers.get(Material.Loam), 6, 'rich loam layer is thin');
+  assert.ok((layers.get(Material.Clay) ?? 0) > (layers.get(Material.Loam) ?? 0));
+  const loam = engine.idx(160, engine.surfaceY[160] + 1);
+  const clay = engine.idx(160, engine.surfaceY[160] + 20);
+  assert.ok(engine.organic[loam] > 0.85 && engine.nutrients[loam] > 0.75, 'topsoil is fertile');
+  assert.ok(engine.organic[loam] > engine.organic[clay] * 4, 'fertility concentrated in thin layer');
+  assert.ok(engine.moisture[loam] > 0.7, 'topsoil starts moist');
+
+  // All tree types plus associated forest ecology.
+  const metrics = engine.computeMetrics();
+  for (const tree of ['oak', 'birch', 'pine', 'willow', 'aspen'] as const) {
+    assert.ok(metrics.speciesCounts[tree] >= 2, `${tree} present`);
+  }
+  for (const species of ['shrub', 'bush', 'fern', 'wildflower', 'vine', 'grass', 'moss', 'reed', 'anubias', 'lily'] as const) {
+    assert.ok(metrics.speciesCounts[species] > 0, `${species} present`);
+  }
+  assert.ok(metrics.hyphaCount > 500 && metrics.mycorrhizalLinks > 0, 'mycelium network present');
+  assert.ok(metrics.mushroomCount > 0);
+  assert.ok(metrics.wormCount >= 30, 'plentiful worms');
+  assert.ok(metrics.frogCount > 0 && metrics.robinCount > 0 && metrics.pondCount > 0 && metrics.pollinatorCount > 0);
+  assert.ok(metrics.mammalCounts.mole > 0 && metrics.mammalCounts.wombat > 0 && metrics.mammalCounts.quoll > 0);
+  assert.ok(Object.values(metrics.arthropodCounts).every((c) => c > 0), 'all arthropod kinds present');
+
+  // Periodic flooding: depth rises to the sheet peak, recedes, repeats.
+  const depthAt = (seconds: number) => {
+    const target = Math.round(seconds * 60);
+    engine.advanceFixedSteps(target - Math.round(engine.simTime * 60));
+    return engine.computeMetrics();
+  };
+  const low = depthAt(6);
+  assert.equal(low.floodPhase, 'low');
+  const peak = depthAt(24);
+  assert.equal(peak.floodPhase, 'flooded');
+  assert.ok(peak.floodDepth > FLOOD_CYCLE.peakDepth - 0.15, `peak depth ${peak.floodDepth}`);
+  assert.ok(peak.surfaceWaterVol > low.surfaceWaterVol * 2.5, 'flood visibly raises surface water');
+  const receded = depthAt(54);
+  assert.equal(receded.floodPhase, 'low');
+  assert.ok(receded.floodDepth < 1.1, `receded depth ${receded.floodDepth}`);
+  const secondPeak = depthAt(60 + 24);
+  assert.ok(secondPeak.floodDepth > FLOOD_CYCLE.peakDepth - 0.15, 'flood repeats next cycle');
+
+  // Flood fluxes are accounted and budgets close.
+  const fluxes = secondPeak.budgetFluxes;
+  assert.ok((fluxes['water.floodIn'] ?? 0) > 0);
+  assert.ok((fluxes['water.floodOut'] ?? 0) > 0);
+  assert.ok((fluxes['carbon.floodSediment'] ?? 0) > 0);
+  assert.ok((fluxes['nutrients.floodSediment'] ?? 0) > 0);
+  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+    assert.ok(secondPeak.budgets[resource].closureRelative < 0.001, `${resource} closure`);
+  }
+  assert.equal(secondPeak.plantDeaths, 0, 'flooding does not mass-kill the forest');
+  assert.ok(secondPeak.treeCount >= 10);
+
+  // Determinism, including the flood cycle.
+  const twin = new TerrariumEngine('floodplain', 'flood-check');
+  twin.advanceFixedSteps(Math.round(engine.simTime * 60));
+  assert.equal(fingerprint(twin), fingerprint(engine));
+
+  // Snapshot round-trip mid-flood preserves preset and cycle phase.
+  const snapshot = JSON.stringify(engine.serializeSnapshot());
+  const restored = new TerrariumEngine('empty', 'unrelated');
+  restored.restoreSnapshot(snapshot);
+  assert.equal(restored.preset, 'floodplain');
+  assert.equal(restored.computeMetrics().floodPhase, engine.computeMetrics().floodPhase);
+  restored.advanceFixedSteps(600);
+  engine.advanceFixedSteps(600);
+  assert.equal(restored.computeMetrics().floodPhase, engine.computeMetrics().floodPhase);
+  assert.ok(Math.abs(restored.computeMetrics().floodDepth - engine.computeMetrics().floodDepth) < 0.2);
+});
+
+test('floodplain forest persists over a long run', () => {
+  const engine = new TerrariumEngine('floodplain', 'flood-long-run');
+  engine.advanceFixedSteps(14400); // 240 sim-seconds, four flood cycles
+  const metrics = engine.computeMetrics();
+  assert.ok(metrics.treeCount >= 10, `trees persist (${metrics.treeCount})`);
+  assert.ok(metrics.plantCount > 60, 'forest does not collapse');
+  assert.ok(metrics.avgPlantHealth > 0.8);
+  assert.equal(metrics.plantDeathsByCause.drought, 0);
+  assert.ok(metrics.wormCount > 40, 'worms persist');
+  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+    assert.ok(metrics.budgets[resource].closureRelative < 0.001, `${resource} closure`);
+  }
 });

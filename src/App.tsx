@@ -116,6 +116,8 @@ const INITIAL_METRICS: SimMetrics = {
   avgNutrients: 0,
   avgPh: 6.4,
   surfaceWaterVol: 0,
+  floodDepth: 0,
+  floodPhase: 'none',
   sedimentAccrued: 0,
   ecosystemPhase: 'Colonizing',
   budgets: {
@@ -148,7 +150,7 @@ function readStartEmptyPref(): boolean {
 }
 
 const SAVE_KEY = 'rhizosphere:save:v1';
-const PRESET_IDS: PresetId[] = ['basin', 'terrace', 'barren', 'oldgrowth', 'empty'];
+const PRESET_IDS: PresetId[] = ['basin', 'terrace', 'barren', 'oldgrowth', 'floodplain', 'empty'];
 
 interface UrlWorldState {
   seed: string;
@@ -773,7 +775,7 @@ export default function App() {
         </h1>
 
         {/* Zone 2: Preset selector links */}
-        <nav className="hidden md:flex items-center gap-6" aria-label="Terrain presets">
+        <nav className="hidden md:flex items-center gap-4 lg:gap-6" aria-label="Terrain presets">
           {PRESETS.map((p) => {
             const active = preset === p.id;
             return (
@@ -782,7 +784,7 @@ export default function App() {
                 type="button"
                 onClick={() => handleSelectPreset(p.id)}
                 title={p.summary}
-                className={`relative py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`relative py-1 text-[11px] lg:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active ? 'text-[#eceae2]' : 'text-[#9aa39a] hover:text-[#e6e4dc]'
                 }`}
               >

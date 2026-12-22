@@ -634,6 +634,14 @@ export function ControlPanel({
                 {metrics.sedimentAccrued.toFixed(1)} cm
               </span>
             </div>
+            {metrics.floodPhase !== 'none' && (
+              <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
+                <span className="text-[#8e978e]">Flood</span>
+                <span className="font-mono tabular-nums text-[#9ed0e4]">
+                  {metrics.floodPhase} · {metrics.floodDepth.toFixed(1)} cells
+                </span>
+              </div>
+            )}
             <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
               <span className="text-[#8e978e]">Hyphae</span>
               <span className="font-mono tabular-nums text-[#e6d7ae]">{metrics.hyphaCount}</span>

@@ -86,7 +86,7 @@ are migrated with defaults and a fresh ledger starts from restored storage.
 ## Controls
 
 - **Presets** (top bar): Watershed Basin, Mineral Terraces, Fresh Bedrock,
-  Old Growth, Empty World. Selecting or resetting a preset restores that
+  Old Growth, Flat Fertile Flooding, Empty World. Selecting or resetting a preset restores that
   preset's default parameters (playback speed is preserved); slider changes
   made afterwards are kept until the next selection/reset, seed changes keep
   current sliders, and share links encode slider diffs against the preset's
@@ -101,6 +101,32 @@ are migrated with defaults and a fresh ledger starts from restored storage.
 - **30 parameters** in the controls drawer: atmosphere & weather, geology &
   hydrology, chemistry & substrate, mycology & fauna, botany & growth.
 - "Start with empty world" is remembered between visits.
+
+## Flat Fertile Flooding demo
+
+A dead-flat floodplain (identical surface height in every column) with a
+**thin rich soil**: 1 cell of litter over 6 cells of fertile, moist loam
+(organic ~0.92→0.62, nutrients ~0.82→0.55 with depth), over sand, clay and
+bedrock — deliberately not a deep Old Growth profile. Its preset defaults
+(`FLOODPLAIN_PARAMS`) are constant strong sun (sunlight 100, cloud cover
+18) and steady substantial rain (78), warm temperature, and low
+erosion/sediment supply so the flat fertile layer is neither stripped nor
+buried. The forest starts with every tree type (oak, birch, pine, willow,
+aspen — two of each, mixed maturity) plus understory, rushes/reeds and
+other aquatics in the standing sheet water, mycelium colonies with
+mycorrhizal links, mushrooms, plentiful worms, arthropods, frogs, robins,
+pond critters, pollinators, moles, a wombat and a quoll.
+
+**Regular flooding events** run on a deterministic 60 sim-second cycle
+(`FLOOD_CYCLE` in `engine.ts`, phase derived from sim time so snapshots
+preserve it): 10 s low water, an 8 s rise to a ~3.4-cell sheet across the
+whole plain, 12 s flooded, a 12 s recession to shallow residual water,
+then low water until the next event. Flood water in/out is accounted in
+the budget ledger (`water.floodIn`/`water.floodOut`), and standing
+floodwater deposits a little fertile silt into the surface cells
+(`carbon`/`nutrients.floodSediment`). The controls drawer shows the flood
+phase and mean depth. Over long runs the forest persists (senescence
+succession only, no drought deaths) and budgets close as in other presets.
 
 ## Empty World: substrate-creation defaults
 

@@ -109,6 +109,29 @@ const MAX_SURFACE_WATER = 36;
 const SURFACE_PERM = [0.02, 0.02, 0.09, 0.42, 0.28, 0.48];
 const PERCOLATION_PERM = [0.09, 0.09, 0.09, 0.5, 0.26, 0.34];
 
+/**
+ * Flat Fertile Flooding sheet-flood cycle, in sim-seconds. The phase is
+ * derived purely from simTime, so it is deterministic per seed and is
+ * preserved across snapshot save/load with no extra state (simTime is
+ * already persisted). One 60s cycle (~108 sim-days): 10s low water, an
+ * 8s rise to a ~3.4-cell sheet across the whole plain, 12s flooded,
+ * a 12s recession back to shallow residual water, then low water again.
+ * Flood water entering/leaving is an accounted external flux
+ * (water.floodIn / water.floodOut), and floodwater deposits a little
+ * fertile sediment (carbon/nutrients.floodSediment) while it stands.
+ */
+export const FLOOD_CYCLE = {
+  period: 60,
+  riseStart: 10,
+  riseEnd: 18,
+  holdEnd: 30,
+  recedeEnd: 42,
+  peakDepth: 3.4,
+  lowDepth: 0.55,
+} as const;
+
+export type FloodPhase = 'low' | 'rising' | 'flooded' | 'receding';
+
 /** Fixed simulation timestep (seconds of sim time at 1x). */
 export const FIXED_DT = 1 / 60;
 /**
@@ -615,6 +638,16 @@ export class TerrariumEngine {
         sandTop = clayTop - Math.round(valueNoise1D(x * 0.1, 13.7) > 0.7 ? 5 : 0);
         loamTop = sandTop;
         litterDepth = 0;
+      } else if (preset === 'floodplain') {
+        // Flat Fertile Flooding: dead-flat plain (identical tops in every
+        // column) with a thin rich layer — 1 cell of litter over 6 cells
+        // of fertile loam — over sand, clay and bedrock. Deliberately not
+        // a deep profile like Old Growth.
+        bedTop = H - 88;
+        clayTop = H - 114;
+        sandTop = H - 124;
+        loamTop = H - 130;
+        litterDepth = 1;
       } else {
         // oldgrowth: soaring deep-humus woodland + serene deep forest pond
         const pond = Math.exp(-Math.pow((nx - 0.62) / 0.12, 2)) * 34;
@@ -645,35 +678,46 @@ export class TerrariumEngine {
       for (let y = clayTop; y < bedTop; y++) {
         const i = this.idx(x, y);
         this.material[i] = Material.Clay;
-        this.compaction[i] = lerp(0.55, 0.85, (y - clayTop) / Math.max(1, bedTop - clayTop));
-        this.moisture[i] = preset === 'oldgrowth' ? 0.56 : 0.38;
-        this.nutrients[i] = 0.3;
-        this.organic[i] = 0.08;
+        const clayDepth = (y - clayTop) / Math.max(1, bedTop - clayTop);
+        this.compaction[i] = preset === 'floodplain' ? lerp(0.42, 0.68, clayDepth) : lerp(0.55, 0.85, clayDepth);
+        this.moisture[i] = preset === 'floodplain' ? 0.62 : preset === 'oldgrowth' ? 0.56 : 0.38;
+        this.nutrients[i] = preset === 'floodplain' ? 0.34 : 0.3;
+        this.organic[i] = preset === 'floodplain' ? 0.1 : 0.08;
         this.phField[i] = 6.9 + Math.sin(x * 0.05) * 0.25;
-        this.oxygenField[i] = lerp(0.45, 0.14, (y - clayTop) / Math.max(1, bedTop - clayTop));
+        this.oxygenField[i] = preset === 'floodplain' ? lerp(0.38, 0.12, clayDepth) : lerp(0.45, 0.14, clayDepth);
         this.strataLayer[i] = 0.3 + Math.sin(y * 0.35 + x * 0.025) * 0.08;
       }
       for (let y = sandTop; y < clayTop; y++) {
         const i = this.idx(x, y);
         this.material[i] = Material.Sand;
-        this.compaction[i] = 0.32;
-        this.moisture[i] = preset === 'oldgrowth' ? 0.5 : 0.32;
-        this.nutrients[i] = 0.26;
-        this.organic[i] = 0.12;
+        this.compaction[i] = preset === 'floodplain' ? 0.26 : 0.32;
+        this.moisture[i] = preset === 'floodplain' ? 0.58 : preset === 'oldgrowth' ? 0.5 : 0.32;
+        this.nutrients[i] = preset === 'floodplain' ? 0.3 : 0.26;
+        this.organic[i] = preset === 'floodplain' ? 0.16 : 0.12;
         this.phField[i] = 6.6 + Math.cos(x * 0.06) * 0.2;
-        this.oxygenField[i] = 0.72;
+        this.oxygenField[i] = preset === 'floodplain' ? 0.55 : 0.72;
         this.strataLayer[i] = 0.56 + Math.cos(y * 0.45 - x * 0.02) * 0.06;
       }
       for (let y = loamTop; y < sandTop; y++) {
         const i = this.idx(x, y);
         const depthNorm = (y - loamTop) / Math.max(1, sandTop - loamTop);
         this.material[i] = Material.Loam;
-        this.compaction[i] = lerp(0.14, 0.38, depthNorm);
-        this.moisture[i] = preset === 'oldgrowth' ? 0.64 : 0.46;
-        this.organic[i] = preset === 'oldgrowth' ? lerp(0.94, 0.5, depthNorm) : lerp(0.72, 0.28, depthNorm);
-        this.nutrients[i] = preset === 'oldgrowth' ? lerp(0.8, 0.46, depthNorm) : lerp(0.56, 0.3, depthNorm);
-        this.phField[i] = lerp(5.9, 6.5, depthNorm) + (preset === 'oldgrowth' ? -0.25 : 0);
-        this.oxygenField[i] = lerp(0.92, 0.52, depthNorm);
+        // Floodplain loam is the thin rich layer: wetter, far more organic
+        // and nutrient-rich than the sand/clay beneath it.
+        this.compaction[i] = preset === 'floodplain' ? lerp(0.1, 0.24, depthNorm) : lerp(0.14, 0.38, depthNorm);
+        this.moisture[i] = preset === 'floodplain' ? 0.78 : preset === 'oldgrowth' ? 0.64 : 0.46;
+        this.organic[i] =
+          preset === 'floodplain' ? lerp(0.92, 0.62, depthNorm)
+          : preset === 'oldgrowth' ? lerp(0.94, 0.5, depthNorm)
+          : lerp(0.72, 0.28, depthNorm);
+        this.nutrients[i] =
+          preset === 'floodplain' ? lerp(0.82, 0.55, depthNorm)
+          : preset === 'oldgrowth' ? lerp(0.8, 0.46, depthNorm)
+          : lerp(0.56, 0.3, depthNorm);
+        this.phField[i] =
+          preset === 'floodplain' ? lerp(6.2, 6.6, depthNorm)
+          : lerp(5.9, 6.5, depthNorm) + (preset === 'oldgrowth' ? -0.25 : 0);
+        this.oxygenField[i] = preset === 'floodplain' ? lerp(0.88, 0.6, depthNorm) : lerp(0.92, 0.52, depthNorm);
         this.strataLayer[i] = 0.78 + depthNorm * 0.12;
       }
       for (let d = 1; d <= litterDepth; d++) {
@@ -682,9 +726,9 @@ export class TerrariumEngine {
           const i = this.idx(x, y);
           this.material[i] = Material.Litter;
           this.compaction[i] = 0.05;
-          this.moisture[i] = preset === 'oldgrowth' ? 0.62 : 0.44;
-          this.organic[i] = 0.96;
-          this.nutrients[i] = 0.52;
+          this.moisture[i] = preset === 'floodplain' ? 0.8 : preset === 'oldgrowth' ? 0.62 : 0.44;
+          this.organic[i] = preset === 'floodplain' ? 0.97 : 0.96;
+          this.nutrients[i] = preset === 'floodplain' ? 0.62 : 0.52;
           this.phField[i] = 5.6;
           this.oxygenField[i] = 0.96;
           this.strataLayer[i] = 0.96;
@@ -947,6 +991,98 @@ export class TerrariumEngine {
       this.spawnPollinator(118, 72, 'bee');
       this.spawnPollinator(268, 68, 'bee');
       this.seedStarterRain(120);
+    } else if (preset === 'floodplain') {
+      // Shallow residual sheet water across the whole plain at load; the
+      // first flood event rises at t=10s of the 60s cycle.
+      this.surfaceWater.fill(1.6);
+
+      // Mycelium colonies through the thin rich layer, under the trees.
+      for (const cx of [40, 96, 152, 208, 264, 300]) {
+        this.spawnMyceliumColony(cx, this.surfaceY[cx] + 4, 40);
+      }
+
+      // Every tree type, two of each, mixed maturity, spaced ~30 cells
+      // apart for the larger canopies.
+      this.spawnPlant(24, 'pine', 0.78, 1.14);
+      const floodOak = this.spawnPlant(54, 'oak', 0.86, 1.22);
+      this.spawnPlant(84, 'birch', 0.72, 1.06);
+      const floodWillow = this.spawnPlant(112, 'willow', 0.88, 1.18);
+      this.spawnPlant(142, 'aspen', 0.76, 1.08);
+      this.spawnPlant(172, 'oak', 0.68, 1.1);
+      this.spawnPlant(202, 'pine', 0.82, 1.2);
+      this.spawnPlant(232, 'willow', 0.8, 1.12);
+      this.spawnPlant(262, 'birch', 0.78, 1.1);
+      this.spawnPlant(292, 'aspen', 0.7, 1.04);
+
+      // Forest understory between the trees.
+      for (const sx of [38, 158, 248]) this.spawnPlant(sx, 'shrub', 0.84, 1.05);
+      for (const bx of [98, 218, 306]) this.spawnPlant(bx, 'bush', 0.82, 1.02);
+      for (const fx of [44, 128, 188, 282]) this.spawnPlant(fx, 'fern', 0.88, 1.08);
+      for (const wf of [34, 122, 226, 276]) this.spawnPlant(wf, 'wildflower', 0.88, 1.0);
+      if (floodOak) this.spawnPlant(56, 'vine', 0.8, 1.0);
+      if (floodWillow) this.spawnPlant(114, 'vine', 0.82, 1.0);
+      this.spawnPlant(204, 'vine', 0.76, 1.0);
+
+      // Rushes and aquatics in the standing sheet water.
+      for (const rx of [30, 92, 150, 196, 254, 310]) {
+        this.spawnPlant(rx, 'reed', 0.82, 0.95 + this.rng.ecology.next() * 0.3);
+      }
+      for (const ax of [76, 136, 212, 268]) {
+        this.spawnPlant(ax, 'anubias', 0.88, 0.95 + this.rng.ecology.next() * 0.25);
+      }
+      for (const lx of [104, 164, 240, 298]) {
+        this.spawnPlant(lx, 'lily', 0.86, 1.0 + this.rng.ecology.next() * 0.2);
+      }
+
+      // Ground cover.
+      for (const gx of [16, 58, 102, 146, 198, 228, 272, 312]) {
+        this.spawnPlant(gx, 'grass', 0.84, 0.9 + this.rng.ecology.next() * 0.3);
+      }
+      for (const mx of [28, 108, 190, 280, 304]) {
+        this.spawnPlant(mx, 'moss', 0.92, 1.0);
+      }
+
+      // Fungi, including bracket shelves on the mature trees.
+      this.spawnMushroom(46, this.surfaceY[46], 1, 'amanita', 0.9);
+      this.spawnMushroom(88, this.surfaceY[88], 2, 'chanterelle', 0.9);
+      this.spawnMushroom(146, this.surfaceY[146], 3, 'coral', 0.85);
+      this.spawnMushroom(208, this.surfaceY[208], 4, 'morel', 0.88);
+      this.spawnMushroom(266, this.surfaceY[266], 5, 'bonnet', 0.86);
+      this.spawnBracketFungiForTrees();
+
+      // Floodplain fauna (worm population topped up by seedWormPopulation).
+      this.spawnFlatworm(178, this.surfaceY[178] + 5);
+      for (let i = 0; i < 22; i++) this.spawnSpringtail(14 + this.rng.ecology.next() * 292);
+      for (const sx of [52, 132, 224, 288]) this.spawnSnail(sx);
+      for (const sx of [72, 168, 258]) this.spawnSlug(sx);
+      for (const x of [42, 118, 206, 282]) this.spawnArthropod(x, this.surfaceY[x], 'cockroach');
+      for (const x of [32, 92, 162, 238, 298]) this.spawnArthropod(x, this.surfaceY[x], 'woodlouse');
+      for (const x of [62, 142, 222, 272]) this.spawnArthropod(x, this.surfaceY[x], 'millipede');
+      for (let t = 0; t < 10; t++) {
+        const tx = t < 5 ? 84 + t * 2.5 : 252 + (t - 5) * 2.5;
+        this.spawnArthropod(tx, this.surfaceY[Math.floor(tx)] + 5 + (t % 3), 'termite');
+      }
+      this.spawnArthropod(102, this.surfaceY[102], 'centipede');
+      this.spawnArthropod(246, this.surfaceY[246], 'centipede');
+      this.spawnArthropod(72, this.surfaceY[72], 'ground_beetle');
+      this.spawnArthropod(262, this.surfaceY[262], 'ground_beetle');
+      this.spawnArthropod(48, this.surfaceY[48], 'spider');
+      this.spawnArthropod(292, this.surfaceY[292], 'spider');
+      this.spawnMammal(96, this.surfaceY[96] + 8, 'mole');
+      this.spawnMammal(238, this.surfaceY[238] + 8, 'mole');
+      this.spawnMammal(64, this.surfaceY[64], 'wombat');
+      this.spawnMammal(282, this.surfaceY[282], 'quoll');
+      for (const fx of [88, 148, 216, 272]) this.spawnFrog(fx);
+      this.spawnRobin(58, 96);
+      this.spawnRobin(176, 92);
+      this.spawnRobin(268, 96);
+      for (let i = 0; i < 7; i++) this.spawnPondCritter(30 + this.rng.ecology.next() * 260, 'tadpole');
+      for (let i = 0; i < 4; i++) this.spawnPondCritter(30 + this.rng.ecology.next() * 260, 'strider');
+      this.spawnPollinator(70, 120, 'butterfly');
+      this.spawnPollinator(190, 116, 'butterfly');
+      this.spawnPollinator(128, 124, 'bee');
+      this.spawnPollinator(256, 120, 'bee');
+      this.seedStarterRain(200);
     } else {
       this.spawnPlant(112, 'moss', 0.25, 0.9);
       this.spawnPlant(214, 'moss', 0.22, 0.85);
@@ -967,7 +1103,7 @@ export class TerrariumEngine {
    */
   private seedWormPopulation(preset: PresetId): void {
     const target =
-      preset === 'basin' ? 38 : preset === 'oldgrowth' ? 42 : preset === 'terrace' ? 24 : preset === 'barren' ? 6 : 0;
+      preset === 'basin' ? 38 : preset === 'floodplain' ? 36 : preset === 'oldgrowth' ? 42 : preset === 'terrace' ? 24 : preset === 'barren' ? 6 : 0;
     const speciesCycle: WormSpecies[] = [
       'nightcrawler', 'red_wiggler', 'pot_worm', 'red_wiggler',
       'nightcrawler', 'pot_worm', 'red_wiggler', 'pot_worm',
@@ -1120,6 +1256,7 @@ export class TerrariumEngine {
     this.updateRainAndSedimentFlux(sdt);
     this.updateSplashes(sdt);
     this.updateSpores(sdt);
+    if (this.preset === 'floodplain') this.updateFloodCycle(sdt);
 
     this.hydroTimer += sdt;
     if (this.hydroTimer >= 0.05) {
@@ -1162,6 +1299,85 @@ export class TerrariumEngine {
     if (started > 0) {
       const elapsed = performance.now() - started;
       this.stepMsEma = this.stepMsEma === 0 ? elapsed : this.stepMsEma * 0.92 + elapsed * 0.08;
+    }
+  }
+
+  /** Flood phase at a sim time, from the deterministic FLOOD_CYCLE. */
+  floodPhaseAt(simTime: number): FloodPhase {
+    const t = ((simTime % FLOOD_CYCLE.period) + FLOOD_CYCLE.period) % FLOOD_CYCLE.period;
+    if (t < FLOOD_CYCLE.riseStart) return 'low';
+    if (t < FLOOD_CYCLE.riseEnd) return 'rising';
+    if (t < FLOOD_CYCLE.holdEnd) return 'flooded';
+    if (t < FLOOD_CYCLE.recedeEnd) return 'receding';
+    return 'low';
+  }
+
+  /** Target mean sheet depth (cells) at a sim time; smoothstep ramps. */
+  private floodTargetDepth(simTime: number): number {
+    const { riseStart, riseEnd, holdEnd, recedeEnd, peakDepth, lowDepth } = FLOOD_CYCLE;
+    const t = ((simTime % FLOOD_CYCLE.period) + FLOOD_CYCLE.period) % FLOOD_CYCLE.period;
+    const smooth = (u: number) => u * u * (3 - 2 * u);
+    if (t < riseStart || t >= recedeEnd) return lowDepth;
+    if (t < riseEnd) return lerp(lowDepth, peakDepth, smooth((t - riseStart) / (riseEnd - riseStart)));
+    if (t < holdEnd) return peakDepth;
+    return lerp(peakDepth, lowDepth, smooth((t - holdEnd) / (recedeEnd - holdEnd)));
+  }
+
+  /**
+   * Periodic sheet flooding for the floodplain preset. During the flood
+   * window the mean surface-water depth is driven toward the cycle target
+   * uniformly across the plain (it is flat, so this reads as one sheet);
+   * water added is an accounted external input (water.floodIn) and water
+   * removed on recession an accounted output (water.floodOut). Standing
+   * floodwater also deposits a little fertile sediment into the surface
+   * cells (carbon/nutrients.floodSediment inputs, clamp overflow out).
+   * In the low phase the plain is left to rain/hydrology alone.
+   */
+  private updateFloodCycle(dt: number): void {
+    const phase = this.floodPhaseAt(this.simTime);
+    if (phase === 'low') return;
+    const W = this.width;
+    let depthSum = 0;
+    for (let x = 0; x < W; x++) depthSum += this.surfaceWater[x];
+    const avgDepth = depthSum / W;
+    const target = this.floodTargetDepth(this.simTime);
+    // Rise/hold top-up rate vs recession drainage rate, cells per second.
+    const maxDelta = (phase === 'receding' ? 0.34 : 0.5) * dt;
+    const delta = clamp(target - avgDepth, -maxDelta, maxDelta);
+    if (delta !== 0) {
+      let added = 0;
+      let removed = 0;
+      for (let x = 0; x < W; x++) {
+        const before = this.surfaceWater[x];
+        const after = clamp(before + delta, 0, MAX_SURFACE_WATER);
+        this.surfaceWater[x] = after;
+        if (after > before) added += after - before;
+        else removed += before - after;
+      }
+      if (added > 0) this.recordFluxKey('water.floodIn', 'water', added, 'in');
+      if (removed > 0) this.recordFluxKey('water.floodOut', 'water', removed, 'out');
+    }
+    if ((phase === 'flooded' || phase === 'receding') && avgDepth > 1.2) {
+      // Fertile silt settling out of the standing floodwater.
+      const organicPerCell = 0.0016 * dt;
+      const nutrientPerCell = 0.0013 * dt;
+      let organicOverflow = 0;
+      let nutrientOverflow = 0;
+      let cells = 0;
+      for (let x = 0; x < W; x++) {
+        const sy = this.surfaceY[x];
+        if (sy >= this.height) continue;
+        const i = sy * W + x;
+        if (this.material[i] === Material.Air || this.material[i] === Material.Bedrock) continue;
+        cells++;
+        organicOverflow += this.addToField(this.organic, i, organicPerCell);
+        nutrientOverflow += this.addToField(this.nutrients, i, nutrientPerCell);
+      }
+      this.recordFluxKey('carbon.floodSediment', 'carbon', organicPerCell * cells, 'in');
+      this.recordFluxKey('nutrients.floodSediment', 'nutrients', nutrientPerCell * cells, 'in');
+      if (organicOverflow > 0) this.recordFluxKey('carbon.clampOverflow', 'carbon', organicOverflow, 'out');
+      if (nutrientOverflow > 0) this.recordFluxKey('nutrients.clampOverflow', 'nutrients', nutrientOverflow, 'out');
+      this.soilDirty = true;
     }
   }
 
@@ -4601,6 +4817,8 @@ export class TerrariumEngine {
       avgNutrients: soilCount ? Math.round((nSum / soilCount) * 100) : 0,
       avgPh: soilCount ? Math.round((phSum / soilCount) * 10) / 10 : 6.5,
       surfaceWaterVol: Math.round(waterVol * 10) / 10,
+      floodDepth: waterVol / this.width,
+      floodPhase: this.preset === 'floodplain' ? this.floodPhaseAt(this.simTime) : 'none',
       sedimentAccrued: Math.round(((this.solidCells - this.initialSolidCells) / this.width) * 0.8 * 10) / 10,
       ecosystemPhase:
         this.plants.length === 0 && this.hyphae.length < 10
