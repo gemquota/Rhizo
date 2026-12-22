@@ -1,5 +1,27 @@
 import { stepEcosystemFauna } from './fauna';
 import {
+  createRngStreams,
+  DEFAULT_SEED,
+  normaliseSeed,
+  restoreRngStreams,
+  rngStreamStates,
+  type RngStreams,
+} from './rng';
+import { plantScaleFor, SCALE } from './scale';
+import {
+  decodeBytes,
+  dequantise01,
+  dequantisePh,
+  encodeBytes,
+  parseSnapshot,
+  quantise01,
+  quantisePh,
+  SNAPSHOT_KIND,
+  SNAPSHOT_VERSION,
+  SnapshotError,
+  type WorldSnapshot,
+} from './snapshot';
+import {
   Arthropod,
   ArthropodKind,
   BrushTool,
@@ -70,6 +92,15 @@ const MAX_RAIN = 620;
 const MAX_SPLASH = 520;
 const MAX_SPORES = 220;
 const MAX_MUSHROOMS = 64;
+
+/** Fixed simulation timestep (seconds of sim time at 1x). */
+export const FIXED_DT = 1 / 60;
+/**
+ * Spiral-of-death cap: at most this many fixed steps run per step() call.
+ * At 8x and 60fps a frame needs 8 steps; a 50ms hitch needs 24. Anything
+ * beyond the cap is dropped rather than making the next frame even later.
+ */
+export const MAX_STEPS_PER_FRAME = 32;
 
 const TREE_SPECIES: PlantSpecies[] = ['oak', 'birch', 'pine', 'willow', 'aspen'];
 const CLONAL_SPECIES: PlantSpecies[] = ['aspen', 'agave', 'grass', 'reed', 'anubias', 'lily', 'moss'];
@@ -142,6 +173,15 @@ export class TerrariumEngine {
 
   params: SimParams = { ...DEFAULT_PARAMS };
   preset: PresetId = 'basin';
+  /** World seed. Same seed + preset + params + fixed steps = same world. */
+  seed: string = DEFAULT_SEED;
+  /** Per-subsystem deterministic RNG streams derived from the seed. */
+  rng: RngStreams = createRngStreams(DEFAULT_SEED, 'basin');
+  /** Leftover sim time not yet consumed by a fixed step. */
+  private accumulator = 0;
+  /** Basic profiling: EMA of fixed-step wall time and total steps run. */
+  private stepMsEma = 0;
+  private fixedStepsRun = 0;
   simTime = 0;
   initialSolidCells = 0;
   solidCells = 0;
@@ -164,7 +204,7 @@ export class TerrariumEngine {
   private windPhase = 0;
   private hydroRowCursor = 0; // staggered updates for smooth 60fps on 320x340
 
-  constructor(initialPreset: PresetId = 'basin') {
+  constructor(initialPreset: PresetId = 'basin', seed: string = DEFAULT_SEED) {
     this.material = new Uint8Array(this.size);
     this.moisture = new Float32Array(this.size);
     this.organic = new Float32Array(this.size);
@@ -186,7 +226,7 @@ export class TerrariumEngine {
       this.grainSeed[i] = hash2D(x * 1.31, y * 1.73);
     }
 
-    this.loadPreset(initialPreset);
+    this.loadPreset(initialPreset, seed);
   }
 
   idx(x: number, y: number): number {
@@ -199,8 +239,21 @@ export class TerrariumEngine {
     return this.material[y * this.width + x] !== Material.Air;
   }
 
-  loadPreset(preset: PresetId): void {
+  loadPreset(preset: PresetId, seed: string = this.seed): void {
     this.preset = preset;
+    this.seed = normaliseSeed(seed);
+    this.rng = createRngStreams(this.seed, preset);
+    this.accumulator = 0;
+    this.sedAccumulator = 0;
+    this.rainAccumulator = 0;
+    this.hydroTimer = 0;
+    this.bioTimer = 0;
+    this.plantTimer = 0;
+    this.mycoTimer = 0;
+    this.faunaTimer = 0;
+    this.seedRainTimer = 0;
+    this.windPhase = 0;
+    this.hydroRowCursor = 0;
     this.material.fill(Material.Air);
     this.moisture.fill(0);
     this.organic.fill(0);
@@ -421,18 +474,18 @@ export class TerrariumEngine {
 
       // Lush Aquatic & Riparian Zone inside/around the pond!
       for (const rx of [128, 134, 198, 204, 210]) {
-        this.spawnPlant(rx, 'reed', 0.76, 0.88 + Math.random() * 0.32);
+        this.spawnPlant(rx, 'reed', 0.76, 0.88 + this.rng.ecology.next() * 0.32);
       }
       for (const ax of [144, 156, 174, 186]) {
-        this.spawnPlant(ax, 'anubias', 0.85, 0.85 + Math.random() * 0.3);
+        this.spawnPlant(ax, 'anubias', 0.85, 0.85 + this.rng.ecology.next() * 0.3);
       }
       for (const lx of [150, 166, 180]) {
-        this.spawnPlant(lx, 'lily', 0.82, 0.95 + Math.random() * 0.25);
+        this.spawnPlant(lx, 'lily', 0.82, 0.95 + this.rng.ecology.next() * 0.25);
       }
 
       // Ground cover grasses & mosses
       for (const gx of [18, 38, 54, 70, 92, 106, 118, 224, 232, 248, 266, 282, 300]) {
-        this.spawnPlant(gx, 'grass', 0.8, 0.8 + Math.random() * 0.4);
+        this.spawnPlant(gx, 'grass', 0.8, 0.8 + this.rng.ecology.next() * 0.4);
       }
       for (const mx of [24, 48, 78, 104, 120, 220, 250, 278, 298]) {
         this.spawnPlant(mx, 'moss', 0.88, 1.0);
@@ -463,7 +516,7 @@ export class TerrariumEngine {
       // Rare predatory hammerhead flatworm
       this.spawnFlatworm(242, this.surfaceY[242] + 9);
 
-      for (let i = 0; i < 20; i++) this.spawnSpringtail(18 + Math.random() * 280);
+      for (let i = 0; i < 20; i++) this.spawnSpringtail(18 + this.rng.ecology.next() * 280);
       this.spawnSnail(80);
       this.spawnSnail(222);
       this.spawnSnail(118);
@@ -496,8 +549,8 @@ export class TerrariumEngine {
       this.spawnRobin(64, 54);
       this.spawnRobin(236, 52);
 
-      for (let i = 0; i < 6; i++) this.spawnPondCritter(148 + Math.random() * 44, 'tadpole');
-      for (let i = 0; i < 3; i++) this.spawnPondCritter(142 + Math.random() * 52, 'strider');
+      for (let i = 0; i < 6; i++) this.spawnPondCritter(148 + this.rng.ecology.next() * 44, 'tadpole');
+      for (let i = 0; i < 3; i++) this.spawnPondCritter(142 + this.rng.ecology.next() * 52, 'strider');
       this.spawnPollinator(54, 72, 'butterfly');
       this.spawnPollinator(164, 92, 'butterfly');
       this.spawnPollinator(240, 78, 'bee');
@@ -526,7 +579,7 @@ export class TerrariumEngine {
       this.spawnWormSpecies(82, this.surfaceY[82] + 9, 'nightcrawler', 'Clitellate');
       this.spawnWormSpecies(166, this.surfaceY[166] + 6, 'red_wiggler', 'Clitellate');
       this.spawnWormSpecies(244, this.surfaceY[244] + 4, 'pot_worm', 'Adult');
-      for (let i = 0; i < 12; i++) this.spawnSpringtail(30 + Math.random() * 250);
+      for (let i = 0; i < 12; i++) this.spawnSpringtail(30 + this.rng.ecology.next() * 250);
       this.spawnSlug(148);
       this.spawnSnail(190);
       this.spawnArthropod(72, this.surfaceY[72], 'cockroach');
@@ -561,7 +614,7 @@ export class TerrariumEngine {
         this.spawnPlant(fx, 'fern', 0.9, 1.1);
       }
       for (const bx of [36, 86, 120, 268]) {
-        this.spawnPlant(bx, Math.random() < 0.5 ? 'shrub' : 'bush', 0.88, 1.05);
+        this.spawnPlant(bx, this.rng.ecology.next() < 0.5 ? 'shrub' : 'bush', 0.88, 1.05);
       }
       for (const vx of [56, 126, 272]) this.spawnPlant(vx, 'vine', 0.84, 1.0);
       for (const wf of [48, 68, 108, 148, 254, 294]) this.spawnPlant(wf, 'wildflower', 0.9, 1.0);
@@ -590,7 +643,7 @@ export class TerrariumEngine {
       this.spawnWormSpecies(286, this.surfaceY[286] + 12, 'nightcrawler', 'Clitellate');
       this.spawnFlatworm(88, this.surfaceY[88] + 10);
       this.spawnFlatworm(270, this.surfaceY[270] + 10);
-      for (let i = 0; i < 24; i++) this.spawnSpringtail(14 + Math.random() * 292);
+      for (let i = 0; i < 24; i++) this.spawnSpringtail(14 + this.rng.ecology.next() * 292);
       for (const sx of [46, 116, 256, 292]) this.spawnSnail(sx);
       for (const sx of [62, 132, 266]) this.spawnSlug(sx);
       for (const x of [36, 78, 126, 260, 296]) this.spawnArthropod(x, this.surfaceY[x], 'cockroach');
@@ -618,8 +671,8 @@ export class TerrariumEngine {
       this.spawnRobin(56, 48);
       this.spawnRobin(130, 50);
       this.spawnRobin(256, 48);
-      for (let i = 0; i < 7; i++) this.spawnPondCritter(180 + Math.random() * 44, 'tadpole');
-      for (let i = 0; i < 4; i++) this.spawnPondCritter(174 + Math.random() * 52, 'strider');
+      for (let i = 0; i < 7; i++) this.spawnPondCritter(180 + this.rng.ecology.next() * 44, 'tadpole');
+      for (let i = 0; i < 4; i++) this.spawnPondCritter(174 + this.rng.ecology.next() * 52, 'strider');
       this.spawnPollinator(66, 62, 'butterfly');
       this.spawnPollinator(196, 86, 'butterfly');
       this.spawnPollinator(118, 72, 'bee');
@@ -637,12 +690,12 @@ export class TerrariumEngine {
   private seedStarterRain(count: number): void {
     for (let i = 0; i < count; i++) {
       this.rain.push({
-        x: Math.random() * this.width,
-        y: Math.random() * 116,
+        x: this.rng.weather.next() * this.width,
+        y: this.rng.weather.next() * 116,
         vx: this.params.wind * 0.14,
-        vy: 42 + Math.random() * 20,
-        size: 0.75 + Math.random() * 0.75,
-        alpha: 0.25 + Math.random() * 0.42,
+        vy: 42 + this.rng.weather.next() * 20,
+        size: (0.75 + this.rng.weather.next() * 0.75) * SCALE.rain,
+        alpha: 0.25 + this.rng.weather.next() * 0.42,
         water: 0.22,
       });
     }
@@ -650,7 +703,7 @@ export class TerrariumEngine {
 
   private spawnBracketFungiForTrees(): void {
     for (const p of this.plants) {
-      if (TREE_SPECIES.includes(p.species) && p.maturity > 0.5 && Math.random() < 0.72) {
+      if (TREE_SPECIES.includes(p.species) && p.maturity > 0.5 && this.rng.fungi.next() < 0.72) {
         const trunkNode = p.nodes.find((n) => n.kind === 'stem' && n.depth >= 1 && n.depth <= 3);
         if (!trunkNode) continue;
         this.mushrooms.push({
@@ -661,13 +714,13 @@ export class TerrariumEngine {
           age: 0,
           maturity: 0.82,
           targetHeight: 2.0,
-          capRadius: 3.4 + Math.random() * 1.4,
+          capRadius: (3.4 + this.rng.fungi.next() * 1.4) * SCALE.mushroom,
           lean: 0,
-          hueShift: (Math.random() - 0.5) * 14,
+          hueShift: (this.rng.fungi.next() - 0.5) * 14,
           variant: 'bracket',
           sporesReleased: 0,
           attachedTreeId: p.id,
-          attachedSide: Math.random() < 0.5 ? -1 : 1,
+          attachedSide: this.rng.fungi.next() < 0.5 ? -1 : 1,
         });
       }
     }
@@ -706,68 +759,98 @@ export class TerrariumEngine {
     return (this.params.wind / 100) * 18 + gust * (1 + Math.abs(this.params.wind) * 0.02);
   }
 
+  /**
+   * Advance the simulation by a real elapsed time using a fixed-timestep
+   * accumulator. The sequence of fixed steps depends only on total sim time
+   * (rawDt x timeScale), not on how frames are chunked, which is what makes
+   * runs reproducible. Excess time beyond the spiral-of-death cap is dropped.
+   */
   step(rawDt: number): void {
     const scale = this.params.timeScale;
-    if (scale <= 0) return;
+    if (scale <= 0 || !Number.isFinite(rawDt) || rawDt <= 0) return;
 
-    const dt = Math.min(rawDt, 0.05) * scale;
-    const subSteps = Math.max(1, Math.min(3, Math.ceil(scale / 3)));
-    const sdt = dt / subSteps;
-
-    for (let s = 0; s < subSteps; s++) {
-      this.simTime += sdt;
-      this.strataClock += sdt * 0.008;
-      this.windPhase += sdt * 0.85;
-
-      this.updateRainAndSedimentFlux(sdt);
-      this.updateSplashes(sdt);
-      this.updateSpores(sdt);
-
-      this.hydroTimer += sdt;
-      if (this.hydroTimer >= 0.05) {
-        this.updateHydrology(this.hydroTimer);
-        this.hydroTimer = 0;
-      }
-
-      this.bioTimer += sdt;
-      if (this.bioTimer >= 0.22) {
-        this.updateBiogeochemistry(this.bioTimer);
-        this.bioTimer = 0;
-      }
-
-      this.mycoTimer += sdt;
-      if (this.mycoTimer >= 0.14) {
-        this.updateMycelium(this.mycoTimer);
-        this.mycoTimer = 0;
-      }
-
-      this.plantTimer += sdt;
-      if (this.plantTimer >= 0.09) {
-        this.updatePlants(this.plantTimer);
-        this.plantTimer = 0;
-      }
-
-      this.faunaTimer += sdt;
-      if (this.faunaTimer >= 0.05) {
-        this.updateFauna(this.faunaTimer);
-        this.faunaTimer = 0;
-      }
-
-      this.seedRainTimer += sdt;
-      if (this.seedRainTimer >= 3.2) {
-        this.tryNaturalColonization();
-        this.seedRainTimer = 0;
-      }
+    this.accumulator += Math.min(rawDt, 0.25) * scale;
+    let steps = 0;
+    while (this.accumulator >= FIXED_DT - 1e-9 && steps < MAX_STEPS_PER_FRAME) {
+      this.stepFixed(FIXED_DT);
+      this.accumulator -= FIXED_DT;
+      steps++;
     }
-
-    this.updatePulses(dt);
+    if (steps >= MAX_STEPS_PER_FRAME) {
+      // Drop backlog instead of spiralling; keep only the sub-step remainder.
+      this.accumulator = Math.min(this.accumulator % FIXED_DT, FIXED_DT);
+    }
+    if (this.accumulator < 0) this.accumulator = 0;
   }
 
+  /** Run exactly `count` fixed steps. Used by tests, benchmarks and step-once. */
+  advanceFixedSteps(count: number): void {
+    const n = Math.max(0, Math.floor(count));
+    for (let i = 0; i < n; i++) this.stepFixed(FIXED_DT);
+  }
+
+  /** Advance one visible tick (3 fixed steps = 50ms of sim time), even when paused. */
   stepOnce(): void {
-    const prev = this.params.timeScale;
-    this.params.timeScale = 1;
-    this.step(0.05);
-    this.params.timeScale = prev;
+    this.advanceFixedSteps(3);
+  }
+
+  /** Basic profiling stats for the dev HUD / benchmark script. */
+  getPerformanceStats(): { stepMs: number; fixedSteps: number; simTime: number } {
+    return { stepMs: this.stepMsEma, fixedSteps: this.fixedStepsRun, simTime: this.simTime };
+  }
+
+  private stepFixed(sdt: number): void {
+    const started = typeof performance !== 'undefined' ? performance.now() : 0;
+    this.simTime += sdt;
+    this.strataClock += sdt * 0.008;
+    this.windPhase += sdt * 0.85;
+
+    this.updateRainAndSedimentFlux(sdt);
+    this.updateSplashes(sdt);
+    this.updateSpores(sdt);
+
+    this.hydroTimer += sdt;
+    if (this.hydroTimer >= 0.05) {
+      this.updateHydrology(this.hydroTimer);
+      this.hydroTimer = 0;
+    }
+
+    this.bioTimer += sdt;
+    if (this.bioTimer >= 0.22) {
+      this.updateBiogeochemistry(this.bioTimer);
+      this.bioTimer = 0;
+    }
+
+    this.mycoTimer += sdt;
+    if (this.mycoTimer >= 0.14) {
+      this.updateMycelium(this.mycoTimer);
+      this.mycoTimer = 0;
+    }
+
+    this.plantTimer += sdt;
+    if (this.plantTimer >= 0.09) {
+      this.updatePlants(this.plantTimer);
+      this.plantTimer = 0;
+    }
+
+    this.faunaTimer += sdt;
+    if (this.faunaTimer >= 0.05) {
+      this.updateFauna(this.faunaTimer);
+      this.faunaTimer = 0;
+    }
+
+    this.seedRainTimer += sdt;
+    if (this.seedRainTimer >= 3.2) {
+      this.tryNaturalColonization();
+      this.seedRainTimer = 0;
+    }
+
+    this.updatePulses(sdt);
+    this.fixedStepsRun++;
+    if (started > 0) {
+      const elapsed = performance.now() - started;
+      this.stepMsEma = this.stepMsEma === 0 ? elapsed : this.stepMsEma * 0.92 + elapsed * 0.08;
+    }
   }
 
   private updateRainAndSedimentFlux(dt: number): void {
@@ -778,12 +861,12 @@ export class TerrariumEngine {
       this.rainAccumulator -= 1;
       const windVx = this.getWindAt(0);
       this.rain.push({
-        x: Math.random() * (this.width + 48) - 24,
-        y: -3 - Math.random() * 10,
-        vx: windVx * 1.15 + (Math.random() - 0.5) * 2,
-        vy: 44 + (this.params.rainfall / 100) * 24 + Math.random() * 12,
-        size: (0.65 + Math.random() * 0.7) * sizeMul,
-        alpha: 0.24 + Math.random() * 0.42,
+        x: this.rng.weather.next() * (this.width + 48) - 24,
+        y: -3 - this.rng.weather.next() * 10,
+        vx: windVx * 1.15 + (this.rng.weather.next() - 0.5) * 2,
+        vy: 44 + (this.params.rainfall / 100) * 24 + this.rng.weather.next() * 12,
+        size: (0.65 + this.rng.weather.next() * 0.7) * sizeMul * SCALE.rain,
+        alpha: 0.24 + this.rng.weather.next() * 0.42,
         water: (0.16 + (this.params.rainfall / 100) * 0.18) * sizeMul,
       });
     }
@@ -792,16 +875,16 @@ export class TerrariumEngine {
     this.sedAccumulator += sedRate * dt;
     while (this.sedAccumulator >= 1 && this.splashes.length < MAX_SPLASH) {
       this.sedAccumulator -= 1;
-      const x = Math.random() * this.width;
-      const mat = Math.random() > 0.34 ? Material.Sand : Math.random() > 0.42 ? Material.Clay : Material.Loam;
+      const x = this.rng.weather.next() * this.width;
+      const mat = this.rng.weather.next() > 0.34 ? Material.Sand : this.rng.weather.next() > 0.42 ? Material.Clay : Material.Loam;
       this.splashes.push({
         x,
-        y: -1 - Math.random() * 6,
-        vx: this.getWindAt(8) * 0.8 + (Math.random() - 0.5) * 3,
-        vy: 14 + Math.random() * 9,
+        y: -1 - this.rng.weather.next() * 6,
+        vx: this.getWindAt(8) * 0.8 + (this.rng.weather.next() - 0.5) * 3,
+        vy: 14 + this.rng.weather.next() * 9,
         life: 0,
         maxLife: 14,
-        size: 1.0 + Math.random() * 0.6,
+        size: (1.0 + this.rng.weather.next() * 0.6) * SCALE.particle,
         kind: 'sediment',
         color: mat === Material.Sand ? '#b5976d' : mat === Material.Clay ? '#8f6f52' : '#5e4b39',
         material: mat,
@@ -847,16 +930,16 @@ export class TerrariumEngine {
     }
     this.soilDirty = true;
 
-    if (this.splashes.length < MAX_SPLASH && Math.random() < 0.36) {
+    if (this.splashes.length < MAX_SPLASH && this.rng.weather.next() < 0.36) {
       const hitWater = this.surfaceWater[gx] > 0.3;
       this.splashes.push({
         x: gx + 0.5,
         y: Math.max(0, sy - (hitWater ? this.surfaceWater[gx] : 0.3)),
-        vx: (Math.random() - 0.5) * 18 + r.vx * 0.15,
-        vy: -(5 + Math.random() * 10),
+        vx: (this.rng.weather.next() - 0.5) * 18 + r.vx * 0.15,
+        vy: -(5 + this.rng.weather.next() * 10),
         life: 0,
-        maxLife: 0.38 + Math.random() * 0.2,
-        size: 0.65 + Math.random() * 0.5,
+        maxLife: 0.38 + this.rng.weather.next() * 0.2,
+        size: (0.65 + this.rng.weather.next() * 0.5) * SCALE.particle,
         kind: 'water',
         color: hitWater ? '#92d4ec' : '#7ebbd1',
       });
@@ -870,7 +953,7 @@ export class TerrariumEngine {
       const rootShield = this.rootStabilization[gx] * (this.params.rootStabilization / 100) * 0.92;
       const waterShield = this.surfaceWater[gx] > 1.2 ? 0.55 : 0;
       const prob = eros * (0.012 + slope * 0.032) * (1 - clamp(rootShield + waterShield, 0, 0.94));
-      if (Math.random() < prob && this.splashes.length < MAX_SPLASH) {
+      if (this.rng.weather.next() < prob && this.splashes.length < MAX_SPLASH) {
         const mat = this.material[i] as Material;
         const org = this.organic[i];
         const min = this.nutrients[i];
@@ -882,15 +965,15 @@ export class TerrariumEngine {
         this.surfaceY[gx] = Math.min(this.height, sy + 1);
         this.solidCells = Math.max(0, this.solidCells - 1);
 
-        const downhill = ly > ry ? -1 : rightIsLower(ry, ly) ? 1 : Math.random() < 0.5 ? -1 : 1;
+        const downhill = ly > ry ? -1 : rightIsLower(ry, ly) ? 1 : this.rng.weather.next() < 0.5 ? -1 : 1;
         this.splashes.push({
           x: gx + 0.5,
           y: sy - 0.5,
-          vx: downhill * (4 + Math.random() * 10) + r.vx * 0.12,
-          vy: -(5 + Math.random() * 6),
+          vx: downhill * (4 + this.rng.weather.next() * 10) + r.vx * 0.12,
+          vy: -(5 + this.rng.weather.next() * 6),
           life: 0,
           maxLife: 5,
-          size: 1.05,
+          size: 1.05 * SCALE.particle,
           kind: mat === Material.Litter ? 'litter' : 'sediment',
           color:
             mat === Material.Litter ? '#7c5c3a' : mat === Material.Loam ? '#574432' : mat === Material.Sand ? '#b5976d' : '#8f6f52',
@@ -1176,13 +1259,13 @@ export class TerrariumEngine {
           const decomp = (0.008 * humusMul + myc * 0.06 * decompMul * mycMul) * m * (0.4 + this.oxygenField[i] * 0.8) * dt;
           if (decomp > 0.001) {
             this.nutrients[i] = clamp(this.nutrients[i] + decomp * 0.9, 0, 1);
-            if (mat === Material.Litter && myc > 0.2 && Math.random() < decomp * 1.4) {
+            if (mat === Material.Litter && myc > 0.2 && this.rng.ecology.next() < decomp * 1.4) {
               this.material[i] = Material.Loam;
               this.compaction[i] = 0.16;
               this.organic[i] = 0.92;
               changed = true;
             }
-            if ((mat === Material.Sand || mat === Material.Clay) && org > 0.45 && myc > 0.2 && Math.random() < 0.06 * dt) {
+            if ((mat === Material.Sand || mat === Material.Clay) && org > 0.45 && myc > 0.2 && this.rng.ecology.next() < 0.06 * dt) {
               this.material[i] = Material.Loam;
               changed = true;
             }
@@ -1228,7 +1311,7 @@ export class TerrariumEngine {
       y,
       parentId: null,
       depth: 0,
-      thickness: 1.8,
+      thickness: 1.8 * SCALE.hypha,
       age: 0,
       energy: 1.0,
       isTip: false,
@@ -1242,7 +1325,7 @@ export class TerrariumEngine {
 
     const arms = 4 + (colonyId % 2);
     for (let k = 0; k < arms; k++) {
-      const ang = (k / arms) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      const ang = (k / arms) * Math.PI * 2 + (this.rng.fungi.next() - 0.5) * 0.35;
       const nx = clamp(root.x + Math.cos(ang) * 3.8, 3, this.width - 4);
       const ny = clamp(root.y + Math.sin(ang) * 2.8, this.surfaceY[Math.floor(nx)] + 1.2, this.height - 6);
       this.addHyphaNode({
@@ -1251,7 +1334,7 @@ export class TerrariumEngine {
         y: ny,
         parentId: root.id,
         depth: 1,
-        thickness: 1.35,
+        thickness: 1.35 * SCALE.hypha,
         age: 0,
         energy: 0.92,
         isTip: true,
@@ -1348,18 +1431,18 @@ export class TerrariumEngine {
       if (moist > 0.25) m.maturity = Math.min(1, m.maturity + dt * 0.05 * act * fruitMul);
       else m.maturity -= dt * 0.015;
 
-      if (m.maturity > 0.78 && m.sporesReleased < 6 && Math.random() < 0.09 * dt) {
+      if (m.maturity > 0.78 && m.sporesReleased < 6 && this.rng.fungi.next() < 0.09 * dt) {
         m.sporesReleased++;
         for (let k = 0; k < 2; k++) {
           if (this.spores.length < MAX_SPORES) {
             this.spores.push({
-              x: m.x + (Math.random() - 0.5) * 3,
+              x: m.x + (this.rng.fungi.next() - 0.5) * 3,
               y: m.y - m.targetHeight * m.maturity * 0.85,
-              vx: this.getWindAt(m.y) * 0.4 + (Math.random() - 0.5) * 4,
-              vy: -(3.2 + Math.random() * 2.8),
+              vx: this.getWindAt(m.y) * 0.4 + (this.rng.fungi.next() - 0.5) * 4,
+              vy: -(3.2 + this.rng.fungi.next() * 2.8),
               life: 0,
-              maxLife: 11 + Math.random() * 6,
-              size: 0.75 + Math.random() * 0.5,
+              maxLife: 11 + this.rng.fungi.next() * 6,
+              size: (0.75 + this.rng.fungi.next() * 0.5) * SCALE.particle,
               kind: 'fungal',
             });
           }
@@ -1375,8 +1458,8 @@ export class TerrariumEngine {
       }
     }
 
-    if (this.mushrooms.length < MAX_MUSHROOMS && this.hyphae.length > 60 && Math.random() < 0.28 * act * fruitMul * dt) {
-      const sample = this.hyphae[Math.floor(Math.random() * this.hyphae.length)];
+    if (this.mushrooms.length < MAX_MUSHROOMS && this.hyphae.length > 60 && this.rng.fungi.next() < 0.28 * act * fruitMul * dt) {
+      const sample = this.hyphae[Math.floor(this.rng.fungi.next() * this.hyphae.length)];
       const gx = clamp(Math.floor(sample.x), 3, this.width - 4);
       const sy = this.surfaceY[gx];
       if (this.surfaceWater[gx] < 0.15 && sample.y - sy < 14 && sample.y - sy > 0.8) {
@@ -1391,7 +1474,7 @@ export class TerrariumEngine {
           }
           if (!crowded) {
             const variants: MushroomVariant[] = ['bonnet', 'chanterelle', 'amanita', 'morel', 'coral'];
-            this.spawnMushroom(gx + (Math.random() - 0.5) * 1.2, sy, sample.colonyId, variants[Math.floor(Math.random() * variants.length)], 0.08);
+            this.spawnMushroom(gx + (this.rng.fungi.next() - 0.5) * 1.2, sy, sample.colonyId, variants[Math.floor(this.rng.fungi.next() * variants.length)], 0.08);
           }
         }
       }
@@ -1412,10 +1495,10 @@ export class TerrariumEngine {
       colonyId,
       age: 0,
       maturity: initialMaturity,
-      targetHeight: variant === 'morel' ? 7.2 + Math.random() * 2.5 : variant === 'coral' ? 5.6 + Math.random() * 2 : 5.2 + Math.random() * 3.6,
-      capRadius: variant === 'amanita' ? 3.4 + Math.random() * 1.2 : variant === 'chanterelle' ? 3.0 + Math.random() * 1.0 : 2.3 + Math.random() * 1.1,
-      lean: (Math.random() - 0.5) * 0.35,
-      hueShift: (Math.random() - 0.5) * 14,
+      targetHeight: (variant === 'morel' ? 7.2 + this.rng.fungi.next() * 2.5 : variant === 'coral' ? 5.6 + this.rng.fungi.next() * 2 : 5.2 + this.rng.fungi.next() * 3.6) * SCALE.mushroom,
+      capRadius: (variant === 'amanita' ? 3.4 + this.rng.fungi.next() * 1.2 : variant === 'chanterelle' ? 3.0 + this.rng.fungi.next() * 1.0 : 2.3 + this.rng.fungi.next() * 1.1) * SCALE.mushroom,
+      lean: (this.rng.fungi.next() - 0.5) * 0.35,
+      hueShift: (this.rng.fungi.next() - 0.5) * 14,
       variant,
       sporesReleased: 0,
     });
@@ -1434,7 +1517,7 @@ export class TerrariumEngine {
 
     for (let k = 0; k < limit; k++) {
       if (this.hyphae.length >= MAX_HYPHAE) break;
-      const tip = tips[Math.floor(Math.random() * tips.length)];
+      const tip = tips[Math.floor(this.rng.fungi.next() * tips.length)];
       if (!tip.isTip) continue;
 
       const gx = clamp(Math.floor(tip.x), 1, this.width - 2);
@@ -1442,12 +1525,12 @@ export class TerrariumEngine {
       const ci = this.idx(gx, gy);
       if (!fastInit && this.moisture[ci] < 0.16) continue;
 
-      let bestAngle = tip.angle + (Math.random() - 0.5) * 0.85;
+      let bestAngle = tip.angle + (this.rng.fungi.next() - 0.5) * 0.85;
       let bestScore = -999;
 
       for (let c = 0; c < 4; c++) {
-        const cand = tip.angle + (Math.random() - 0.5) * 1.6;
-        const dist = 3.6 + Math.random() * 2.0;
+        const cand = tip.angle + (this.rng.fungi.next() - 0.5) * 1.6;
+        const dist = 3.6 + this.rng.fungi.next() * 2.0;
         const tx = clamp(tip.x + Math.cos(cand) * dist, 2, this.width - 3);
         const ty = clamp(tip.y + Math.sin(cand) * dist, 2, this.height - 4);
         const ix = Math.floor(tx);
@@ -1461,7 +1544,7 @@ export class TerrariumEngine {
           Math.abs(Math.cos(cand)) * 0.45 -
           depthPen -
           this.myceliumField[ti] * 0.5 +
-          Math.random() * 0.25;
+          this.rng.fungi.next() * 0.25;
         if (score > bestScore) {
           bestScore = score;
           bestAngle = cand;
@@ -1472,7 +1555,7 @@ export class TerrariumEngine {
         continue;
       }
 
-      const segLen = 3.2 + Math.random() * 2.2;
+      const segLen = 3.2 + this.rng.fungi.next() * 2.2;
       const nx = clamp(tip.x + Math.cos(bestAngle) * segLen, 2, this.width - 3);
       const ny = clamp(tip.y + Math.sin(bestAngle) * segLen, this.surfaceY[Math.floor(nx)] + 0.9, this.height - 4);
 
@@ -1493,7 +1576,7 @@ export class TerrariumEngine {
         anastomosisTargetId: null,
       };
 
-      if (!fastInit && Math.random() < anastProb) {
+      if (!fastInit && this.rng.fungi.next() < anastProb) {
         for (let hi = 0; hi < this.hyphae.length; hi += 3) {
           const other = this.hyphae[hi];
           if (other.id === tip.id || other.id === tip.parentId) continue;
@@ -1529,8 +1612,8 @@ export class TerrariumEngine {
       this.addHyphaNode(newNode);
       tip.isTip = false;
 
-      if (this.hyphae.length < MAX_HYPHAE - 2 && Math.random() < 0.38 + this.organic[ci] * 0.25) {
-        const bAng = bestAngle + (Math.random() < 0.5 ? 1 : -1) * (0.55 + Math.random() * 0.55);
+      if (this.hyphae.length < MAX_HYPHAE - 2 && this.rng.fungi.next() < 0.38 + this.organic[ci] * 0.25) {
+        const bAng = bestAngle + (this.rng.fungi.next() < 0.5 ? 1 : -1) * (0.55 + this.rng.fungi.next() * 0.55);
         const bx = clamp(tip.x + Math.cos(bAng) * (segLen * 0.88), 2, this.width - 3);
         const by = clamp(tip.y + Math.sin(bAng) * (segLen * 0.88), this.surfaceY[Math.floor(bx)] + 0.9, this.height - 4);
         if (this.material[this.idx(Math.floor(bx), Math.floor(by))] !== Material.Bedrock) {
@@ -1578,15 +1661,15 @@ export class TerrariumEngine {
 
   private updatePulses(dt: number): void {
     const spawnChance = (this.params.myceliumActivity / 100) * 28 * dt;
-    if (this.pulses.length < MAX_PULSES && this.hyphae.length > 8 && Math.random() < spawnChance) {
-      const h = this.hyphae[Math.floor(Math.random() * this.hyphae.length)];
+    if (this.pulses.length < MAX_PULSES && this.hyphae.length > 8 && this.rng.fungi.next() < spawnChance) {
+      const h = this.hyphae[Math.floor(this.rng.fungi.next() * this.hyphae.length)];
       if (h.parentId !== null) {
-        const isCarbon = h.dockedPlantId !== null || Math.random() < 0.35;
+        const isCarbon = h.dockedPlantId !== null || this.rng.fungi.next() < 0.35;
         this.pulses.push({
           fromNodeId: isCarbon ? h.id : h.parentId,
           toNodeId: isCarbon ? h.parentId : h.id,
           t: 0,
-          speed: 1.4 + Math.random() * 1.4,
+          speed: 1.4 + this.rng.fungi.next() * 1.4,
           kind: isCarbon ? 'carbon' : 'nutrient',
         });
       }
@@ -1597,7 +1680,7 @@ export class TerrariumEngine {
       p.t += p.speed * dt;
       if (p.t >= 1) {
         const current = this.hyphaMap.get(p.toNodeId);
-        if (!current || Math.random() < 0.14) {
+        if (!current || this.rng.fungi.next() < 0.14) {
           this.pulses.splice(i, 1);
           continue;
         }
@@ -1609,7 +1692,7 @@ export class TerrariumEngine {
           const children = this.hyphaChildren.get(current.id);
           if (children && children.length > 0) {
             p.fromNodeId = current.id;
-            p.toNodeId = children[Math.floor(Math.random() * children.length)];
+            p.toNodeId = children[Math.floor(this.rng.fungi.next() * children.length)];
             p.t = 0;
           } else {
             this.pulses.splice(i, 1);
@@ -1622,7 +1705,7 @@ export class TerrariumEngine {
   // ---------------- DIVERSE FAUNA ----------------
 
   spawnWorm(gx: number, gy: number): void {
-    const species: WormSpecies = Math.random() < 0.45 ? 'nightcrawler' : Math.random() < 0.7 ? 'red_wiggler' : 'pot_worm';
+    const species: WormSpecies = this.rng.fauna.next() < 0.45 ? 'nightcrawler' : this.rng.fauna.next() < 0.7 ? 'red_wiggler' : 'pot_worm';
     this.spawnWormSpecies(gx, gy, species, 'Adult');
   }
 
@@ -1633,8 +1716,8 @@ export class TerrariumEngine {
     const y = clamp(Math.max(sy + 2, gy), sy + 2, this.height - 10);
     if (this.material[this.idx(Math.floor(x), Math.floor(y))] === Material.Bedrock) return;
     const segCount = species === 'nightcrawler' ? 12 : species === 'red_wiggler' ? 9 : 6;
-    const segSpacing = species === 'nightcrawler' ? 1.25 : species === 'red_wiggler' ? 0.95 : 0.65;
-    const thickness = species === 'nightcrawler' ? 1.85 : species === 'red_wiggler' ? 1.3 : 0.85;
+    const segSpacing = (species === 'nightcrawler' ? 1.25 : species === 'red_wiggler' ? 0.95 : 0.65) * SCALE.worm;
+    const thickness = (species === 'nightcrawler' ? 1.85 : species === 'red_wiggler' ? 1.3 : 0.85) * SCALE.worm;
     const segs = Array.from({ length: segCount }, (_, k) => ({ x: x - k * segSpacing, y }));
     this.worms.push({
       id: this.nextFaunaId++,
@@ -1643,14 +1726,14 @@ export class TerrariumEngine {
       segments: segs,
       segSpacing,
       thickness,
-      angle: Math.random() * Math.PI * 2,
-      speed: species === 'nightcrawler' ? 3.2 : species === 'red_wiggler' ? 3.9 : 2.6,
+      angle: this.rng.fauna.next() * Math.PI * 2,
+      speed: (species === 'nightcrawler' ? 3.2 : species === 'red_wiggler' ? 3.9 : 2.6) * 0.9,
       energy: 0.82,
       age: stage === 'Juvenile' ? 0 : stage === 'Adult' ? 18 : 38,
-      reproTimer: 4 + Math.random() * 10,
+      reproTimer: 4 + this.rng.fauna.next() * 10,
       mateId: null,
-      phase: Math.random() * Math.PI * 2,
-      targetSurface: Math.random() < 0.4,
+      phase: this.rng.fauna.next() * Math.PI * 2,
+      targetSurface: this.rng.fauna.next() < 0.4,
     });
   }
 
@@ -1659,16 +1742,16 @@ export class TerrariumEngine {
     const x = clamp(gx, 6, this.width - 7);
     const sy = this.surfaceY[Math.floor(x)];
     const y = clamp(Math.max(sy + 2, gy), sy + 2, this.height - 10);
-    const segs = Array.from({ length: 13 }, (_, k) => ({ x: x - k * 1.15, y }));
+    const segs = Array.from({ length: 13 }, (_, k) => ({ x: x - k * 1.15 * SCALE.mollusk, y }));
     this.flatworms.push({
       id: this.nextFaunaId++,
       segments: segs,
-      angle: Math.random() * Math.PI * 2,
-      speed: 4.1 + Math.random() * 1.0,
+      angle: this.rng.fauna.next() * Math.PI * 2,
+      speed: (4.1 + this.rng.fauna.next() * 1.0) * 0.9,
       energy: 1.0,
-      phase: Math.random() * Math.PI * 2,
+      phase: this.rng.fauna.next() * Math.PI * 2,
       huntTargetId: null,
-      hue: 38 + Math.random() * 14,
+      hue: 38 + this.rng.fauna.next() * 14,
     });
   }
 
@@ -1679,10 +1762,10 @@ export class TerrariumEngine {
       id: this.nextFaunaId++,
       x,
       y: this.surfaceY[Math.floor(x)] - 0.2,
-      vx: (Math.random() < 0.5 ? -1 : 1) * (3 + Math.random() * 3.5),
+      vx: (this.rng.fauna.next() < 0.5 ? -1 : 1) * (3 + this.rng.fauna.next() * 3.5),
       vy: 0,
-      phase: Math.random() * Math.PI * 2,
-      size: 0.7 + Math.random() * 0.4,
+      phase: this.rng.fauna.next() * Math.PI * 2,
+      size: (0.7 + this.rng.fauna.next() * 0.4) * SCALE.microfauna,
     });
   }
 
@@ -1693,11 +1776,11 @@ export class TerrariumEngine {
       id: this.nextFaunaId++,
       x,
       y: this.surfaceY[Math.floor(x)],
-      dir: Math.random() < 0.5 ? 1 : -1,
-      speed: 0.9 + Math.random() * 0.5,
-      hue: Math.random() < 0.5 ? 28 + Math.random() * 16 : 60 + Math.random() * 20,
-      size: 0.9 + Math.random() * 0.4,
-      phase: Math.random() * Math.PI * 2,
+      dir: this.rng.fauna.next() < 0.5 ? 1 : -1,
+      speed: 0.9 + this.rng.fauna.next() * 0.5,
+      hue: this.rng.fauna.next() < 0.5 ? 28 + this.rng.fauna.next() * 16 : 60 + this.rng.fauna.next() * 20,
+      size: (0.9 + this.rng.fauna.next() * 0.4) * SCALE.mollusk,
+      phase: this.rng.fauna.next() * Math.PI * 2,
       energy: 0.85,
     });
   }
@@ -1709,11 +1792,11 @@ export class TerrariumEngine {
       id: this.nextFaunaId++,
       x,
       y: this.surfaceY[Math.floor(x)],
-      dir: Math.random() < 0.5 ? 1 : -1,
-      speed: 0.8 + Math.random() * 0.5,
-      shellHue: 24 + Math.random() * 24,
-      shellBands: Math.random() < 0.6,
-      phase: Math.random() * Math.PI * 2,
+      dir: this.rng.fauna.next() < 0.5 ? 1 : -1,
+      speed: 0.8 + this.rng.fauna.next() * 0.5,
+      shellHue: 24 + this.rng.fauna.next() * 24,
+      shellBands: this.rng.fauna.next() < 0.6,
+      phase: this.rng.fauna.next() * Math.PI * 2,
       energy: 0.85,
       retracted: 0,
     });
@@ -1739,25 +1822,25 @@ export class TerrariumEngine {
       kind,
       x,
       y,
-      dir: Math.random() < 0.5 ? -1 : 1,
-      speed: speedMap[kind] * (0.85 + Math.random() * 0.3),
+      dir: this.rng.fauna.next() < 0.5 ? -1 : 1,
+      speed: speedMap[kind] * (0.85 + this.rng.fauna.next() * 0.3) * 0.92,
       energy: 0.9,
-      phase: Math.random() * Math.PI * 2,
-      size: 0.9 + Math.random() * 0.25,
+      phase: this.rng.fauna.next() * Math.PI * 2,
+      size: (0.9 + this.rng.fauna.next() * 0.25) * SCALE.arthropod,
       rolled: 0,
-      role: kind === 'termite' ? (Math.random() < 0.25 ? 'soldier' : 'worker') : undefined,
+      role: kind === 'termite' ? (this.rng.fauna.next() < 0.25 ? 'soldier' : 'worker') : undefined,
       underground,
-      targetY: underground ? clamp(sy + 7 + Math.random() * 14, sy + 5, this.height - 14) : undefined,
-      huntCooldown: Math.random() * 2,
+      targetY: underground ? clamp(sy + 7 + this.rng.fauna.next() * 14, sy + 5, this.height - 14) : undefined,
+      huntCooldown: this.rng.fauna.next() * 2,
       hue:
         kind === 'cockroach'
-          ? 24 + Math.random() * 10
+          ? 24 + this.rng.fauna.next() * 10
           : kind === 'woodlouse'
-            ? 208 + Math.random() * 16
+            ? 208 + this.rng.fauna.next() * 16
             : kind === 'centipede'
-              ? 22 + Math.random() * 12
+              ? 22 + this.rng.fauna.next() * 12
               : kind === 'ground_beetle'
-                ? 148 + Math.random() * 24
+                ? 148 + this.rng.fauna.next() * 24
                 : 32,
     });
   }
@@ -1767,24 +1850,24 @@ export class TerrariumEngine {
     if (this.mammals.filter((m) => m.kind === kind).length >= cap) return;
     const x = clamp(gx, 10, this.width - 11);
     const sy = this.surfaceY[Math.floor(x)];
-    const burrowY = clamp(sy + (kind === 'wombat' ? 11 : 13), sy + 6, this.height - 14);
+    const burrowY = clamp(sy + (kind === 'wombat' ? 11 : 13) * SCALE.mammal, sy + 5, this.height - 14);
     const y = kind === 'mole' ? clamp(Math.max(sy + 5, gy), sy + 5, this.height - 12) : sy;
     this.mammals.push({
       id: this.nextFaunaId++,
       kind,
       x,
       y,
-      dir: Math.random() < 0.5 ? -1 : 1,
-      speed: kind === 'quoll' ? 9.5 : kind === 'wombat' ? 4.2 : 3.4,
+      dir: this.rng.fauna.next() < 0.5 ? -1 : 1,
+      speed: (kind === 'quoll' ? 9.5 : kind === 'wombat' ? 4.2 : 3.4) * 0.9,
       energy: 1.0,
       age: 0,
       state: kind === 'wombat' ? 'forage' : kind === 'mole' ? 'dig' : 'forage',
       burrowX: x,
       burrowY,
-      stateTimer: 8 + Math.random() * 8,
-      scatTimer: 12 + Math.random() * 10,
-      phase: Math.random() * Math.PI * 2,
-      angle: Math.random() < 0.5 ? 0.1 : Math.PI - 0.1,
+      stateTimer: 8 + this.rng.fauna.next() * 8,
+      scatTimer: 12 + this.rng.fauna.next() * 10,
+      phase: this.rng.fauna.next() * Math.PI * 2,
+      angle: this.rng.fauna.next() < 0.5 ? 0.1 : Math.PI - 0.1,
     });
   }
 
@@ -1798,13 +1881,13 @@ export class TerrariumEngine {
       y: sy,
       vx: 0,
       vy: 0,
-      dir: Math.random() < 0.5 ? -1 : 1,
+      dir: this.rng.fauna.next() < 0.5 ? -1 : 1,
       energy: 1.0,
-      hopTimer: 1.5 + Math.random() * 3,
+      hopTimer: 1.5 + this.rng.fauna.next() * 3,
       tongueTimer: 0,
       tongueX: x,
       tongueY: sy,
-      phase: Math.random() * Math.PI * 2,
+      phase: this.rng.fauna.next() * Math.PI * 2,
       inWater: this.surfaceWater[Math.floor(x)] > 1,
     });
   }
@@ -1819,20 +1902,20 @@ export class TerrariumEngine {
       y: Math.min(sy, gy),
       vx: 0,
       vy: 0,
-      dir: Math.random() < 0.5 ? -1 : 1,
+      dir: this.rng.fauna.next() < 0.5 ? -1 : 1,
       state: 'hop',
-      stateTimer: 4 + Math.random() * 4,
+      stateTimer: 4 + this.rng.fauna.next() * 4,
       targetX: x,
       targetY: sy,
       energy: 1.0,
-      wingPhase: Math.random() * Math.PI * 2,
-      hue: 16 + Math.random() * 8,
+      wingPhase: this.rng.fauna.next() * Math.PI * 2,
+      hue: 16 + this.rng.fauna.next() * 8,
     });
   }
 
   spawnFaunaBrush(id: FaunaBrushId, gx: number, gy: number): void {
     if (id === 'nightcrawler' || id === 'red_wiggler' || id === 'pot_worm') {
-      this.spawnWormSpecies(gx, gy, id, Math.random() < 0.4 ? 'Clitellate' : 'Adult');
+      this.spawnWormSpecies(gx, gy, id, this.rng.fauna.next() < 0.4 ? 'Clitellate' : 'Adult');
     } else if (id === 'flatworm') {
       this.spawnFlatworm(gx, gy);
     } else if (id === 'slug') {
@@ -1841,7 +1924,7 @@ export class TerrariumEngine {
       this.spawnSnail(gx);
     } else if (id === 'termite') {
       for (let k = 0; k < 4; k++) {
-        this.spawnArthropod(gx + (Math.random() - 0.5) * 4, gy + (Math.random() - 0.5) * 2, 'termite');
+        this.spawnArthropod(gx + (this.rng.fauna.next() - 0.5) * 4, gy + (this.rng.fauna.next() - 0.5) * 2, 'termite');
       }
     } else if (
       id === 'cockroach' ||
@@ -1870,10 +1953,10 @@ export class TerrariumEngine {
     this.pondCritters.push({
       id: this.nextFaunaId++,
       x,
-      y: kind === 'strider' ? sy - sw : sy - sw * (0.25 + Math.random() * 0.5),
-      vx: (Math.random() < 0.5 ? -1 : 1) * (kind === 'strider' ? 5 : 4),
+      y: kind === 'strider' ? sy - sw : sy - sw * (0.25 + this.rng.fauna.next() * 0.5),
+      vx: (this.rng.fauna.next() < 0.5 ? -1 : 1) * (kind === 'strider' ? 5 : 4),
       vy: 0,
-      phase: Math.random() * Math.PI * 2,
+      phase: this.rng.fauna.next() * Math.PI * 2,
       kind,
     });
   }
@@ -1884,15 +1967,15 @@ export class TerrariumEngine {
       id: this.nextFaunaId++,
       x: clamp(gx, 8, this.width - 9),
       y: clamp(gy, 22, this.height - 60),
-      vx: (Math.random() - 0.5) * 12,
-      vy: (Math.random() - 0.5) * 4,
+      vx: (this.rng.fauna.next() - 0.5) * 12,
+      vy: (this.rng.fauna.next() - 0.5) * 4,
       kind,
       targetPlantId: null,
-      targetX: 30 + Math.random() * (this.width - 60),
-      targetY: Math.floor(this.height * 0.32) + Math.random() * Math.floor(this.height * 0.24),
+      targetX: 30 + this.rng.fauna.next() * (this.width - 60),
+      targetY: Math.floor(this.height * 0.32) + this.rng.fauna.next() * Math.floor(this.height * 0.24),
       pollenCarry: 0,
-      wingPhase: Math.random() * Math.PI * 2,
-      hue: kind === 'butterfly' ? [34, 48, 205, 342, 278][Math.floor(Math.random() * 5)] : 44,
+      wingPhase: this.rng.fauna.next() * Math.PI * 2,
+      hue: kind === 'butterfly' ? [34, 48, 205, 342, 278][Math.floor(this.rng.fauna.next() * 5)] : 44,
       restTimer: 0,
     });
   }
@@ -1906,8 +1989,8 @@ export class TerrariumEngine {
     // 2. Springtails
     for (const s of this.springtails) {
       s.phase += dt * 10;
-      if (Math.random() < 0.6 * dt) s.vx = (Math.random() < 0.5 ? -1 : 1) * (2.6 + Math.random() * 4);
-      if (Math.random() < 0.35 * dt && s.vy === 0) s.vy = -(5 + Math.random() * 4.5);
+      if (this.rng.fauna.next() < 0.6 * dt) s.vx = (this.rng.fauna.next() < 0.5 ? -1 : 1) * (2.6 + this.rng.fauna.next() * 4);
+      if (this.rng.fauna.next() < 0.35 * dt && s.vy === 0) s.vy = -(5 + this.rng.fauna.next() * 4.5);
       s.x += s.vx * dt;
       if (s.x < 3 || s.x > W - 4) {
         s.vx *= -1;
@@ -1935,9 +2018,9 @@ export class TerrariumEngine {
         const leftSw = this.surfaceWater[Math.max(0, gx - 4)];
         const rightSw = this.surfaceWater[Math.min(W - 1, gx + 4)];
         c.vx = leftSw > rightSw ? -Math.abs(c.vx || 4) : Math.abs(c.vx || 4);
-      } else if (Math.random() < 0.35 * dt) {
-        c.vx = (Math.random() < 0.5 ? -1 : 1) * (3.5 + Math.random() * 4.5);
-        if (c.kind === 'tadpole') c.vy = (Math.random() - 0.5) * 3;
+      } else if (this.rng.fauna.next() < 0.35 * dt) {
+        c.vx = (this.rng.fauna.next() < 0.5 ? -1 : 1) * (3.5 + this.rng.fauna.next() * 4.5);
+        if (c.kind === 'tadpole') c.vy = (this.rng.fauna.next() - 0.5) * 3;
       }
       c.x = clamp(c.x + c.vx * dt, 2, W - 3);
       const nGx = clamp(Math.floor(c.x), 0, W - 1);
@@ -1970,33 +2053,33 @@ export class TerrariumEngine {
       }
       const dist = Math.hypot(b.targetX - b.x, b.targetY - b.y);
       if (dist < 3.5) {
-        if (b.targetPlantId !== null && b.pollenCarry > 0.3 && this.spores.length < MAX_SPORES && Math.random() < (this.params.seedDispersal / 100) * 0.8) {
+        if (b.targetPlantId !== null && b.pollenCarry > 0.3 && this.spores.length < MAX_SPORES && this.rng.fauna.next() < (this.params.seedDispersal / 100) * 0.8) {
           this.spores.push({
             x: b.x,
             y: b.y,
-            vx: this.getWindAt(b.y) * 0.65 + (Math.random() - 0.5) * 4,
+            vx: this.getWindAt(b.y) * 0.65 + (this.rng.fauna.next() - 0.5) * 4,
             vy: -1.8,
             life: 0,
             maxLife: 14,
-            size: 0.95,
+            size: 0.95 * SCALE.particle,
             kind: 'seed',
             species: 'wildflower',
           });
         }
         b.pollenCarry = Math.min(1, b.pollenCarry + 0.5);
-        b.restTimer = b.kind === 'butterfly' ? 1.1 + Math.random() * 1.2 : 0.6 + Math.random() * 0.6;
-        if (blossoms.length > 0 && Math.random() < 0.78) {
-          const pick = blossoms[Math.floor(Math.random() * blossoms.length)];
+        b.restTimer = b.kind === 'butterfly' ? 1.1 + this.rng.fauna.next() * 1.2 : 0.6 + this.rng.fauna.next() * 0.6;
+        if (blossoms.length > 0 && this.rng.fauna.next() < 0.78) {
+          const pick = blossoms[Math.floor(this.rng.fauna.next() * blossoms.length)];
           b.targetPlantId = pick.plant.id;
           b.targetX = pick.x;
           b.targetY = pick.y - 1;
         } else {
           b.targetPlantId = null;
-          b.targetX = 24 + Math.random() * (W - 48);
-          b.targetY = Math.floor(this.height * 0.28) + Math.random() * Math.floor(this.height * 0.28);
+          b.targetX = 24 + this.rng.fauna.next() * (W - 48);
+          b.targetY = Math.floor(this.height * 0.28) + this.rng.fauna.next() * Math.floor(this.height * 0.28);
         }
       } else {
-        const speed = b.kind === 'bee' ? 15 : 8.5;
+        const speed = (b.kind === 'bee' ? 15 : 8.5) * 0.92;
         const dx = (b.targetX - b.x) / dist;
         const dy = (b.targetY - b.y) / dist;
         b.vx = lerp(b.vx, dx * speed + this.getWindAt(b.y) * 0.12, dt * 3.5);
@@ -2009,9 +2092,9 @@ export class TerrariumEngine {
     // Dynamic pollinator population following slider (disabled in Empty World)
     if (this.preset !== 'empty') {
       const targetPol = Math.round((this.params.pollinatorDensity / 100) * (blossoms.length > 0 ? 10 : 3));
-      if (this.pollinators.length < targetPol && Math.random() < 0.15 * dt) {
-        this.spawnPollinator(Math.random() * W, Math.floor(this.height * 0.34), Math.random() < 0.55 ? 'butterfly' : 'bee');
-      } else if (this.pollinators.length > targetPol + 2 && Math.random() < 0.1 * dt) {
+      if (this.pollinators.length < targetPol && this.rng.fauna.next() < 0.15 * dt) {
+        this.spawnPollinator(this.rng.fauna.next() * W, Math.floor(this.height * 0.34), this.rng.fauna.next() < 0.55 ? 'butterfly' : 'bee');
+      } else if (this.pollinators.length > targetPol + 2 && this.rng.fauna.next() < 0.1 * dt) {
         this.pollinators.pop();
       }
     }
@@ -2025,30 +2108,30 @@ export class TerrariumEngine {
     const sy = this.surfaceY[gx];
     if (sy >= this.height - 6 || sy < Math.floor(this.height * 0.2)) return null;
 
-    const scale = customScale ?? (0.78 + Math.random() * 0.52);
+    const scale = (customScale ?? (0.78 + this.rng.plants.next() * 0.52)) * plantScaleFor(species);
     const foliageHue =
       species === 'pine'
-        ? 136 + Math.random() * 14
+        ? 136 + this.rng.plants.next() * 14
         : species === 'birch'
-          ? 94 + Math.random() * 16
+          ? 94 + this.rng.plants.next() * 16
           : species === 'willow'
-            ? 98 + Math.random() * 16
+            ? 98 + this.rng.plants.next() * 16
             : species === 'anubias'
-              ? 138 + Math.random() * 14
+              ? 138 + this.rng.plants.next() * 14
               : species === 'lily'
-                ? 118 + Math.random() * 14
+                ? 118 + this.rng.plants.next() * 14
                 : species === 'reed'
-                  ? 82 + Math.random() * 16
+                  ? 82 + this.rng.plants.next() * 16
                   : species === 'grass'
-                    ? 96 + Math.random() * 20
+                    ? 96 + this.rng.plants.next() * 20
                     : species === 'moss'
-                      ? 104 + Math.random() * 18
+                      ? 104 + this.rng.plants.next() * 18
                       : species === 'shrub'
-                        ? 122 + Math.random() * 16
-                        : 108 + Math.random() * 20;
+                        ? 122 + this.rng.plants.next() * 16
+                        : 108 + this.rng.plants.next() * 20;
 
     const flowerPalette = species === 'lily' ? [338, 48, 355, 290] : [345, 28, 48, 272, 198, 12];
-    const flowerHue = flowerPalette[Math.floor(Math.random() * flowerPalette.length)];
+    const flowerHue = flowerPalette[Math.floor(this.rng.plants.next() * flowerPalette.length)];
 
     const maxNodes =
       species === 'oak'
@@ -2113,9 +2196,9 @@ export class TerrariumEngine {
       maxNodes,
       foliageHue,
       flowerHue,
-      swayOffset: Math.random() * Math.PI * 2,
-      litterTimer: 7 + Math.random() * 10,
-      cloneTimer: 16 + Math.random() * 18,
+      swayOffset: this.rng.plants.next() * Math.PI * 2,
+      litterTimer: 7 + this.rng.plants.next() * 10,
+      cloneTimer: 16 + this.rng.plants.next() * 18,
       colonyId: CLONAL_SPECIES.includes(species) ? this.nextColonyId++ : undefined,
       climbTreeId,
       nodes: [],
@@ -2140,7 +2223,7 @@ export class TerrariumEngine {
                   ? 1.0
                   : 2.8 * scale;
 
-    const baseAngle = -Math.PI * 0.5 + (Math.random() - 0.5) * (isTree ? 0.14 : 0.3);
+    const baseAngle = -Math.PI * 0.5 + (this.rng.plants.next() - 0.5) * (isTree ? 0.14 : 0.3);
     plant.nodes.push({
       id: plant.nextNodeId++,
       x: plant.baseX,
@@ -2160,7 +2243,7 @@ export class TerrariumEngine {
       leafSize: species === 'anubias' ? 5.2 * scale : 2.2 * scale,
       leafGrowth: 0.2,
       leafAngle: baseAngle - 0.5,
-      leafPhase: Math.random() * Math.PI * 2,
+      leafPhase: this.rng.plants.next() * Math.PI * 2,
       hasFlower: false,
       flowerGrowth: 0,
       flowerHue,
@@ -2176,8 +2259,8 @@ export class TerrariumEngine {
       y: plant.baseY + 1.0,
       parentId: null,
       depth: 0,
-      angle: Math.PI * 0.5 + (Math.random() - 0.5) * 0.22,
-      thickness: isTree ? 2.1 : 0.9,
+      angle: Math.PI * 0.5 + (this.rng.plants.next() - 0.5) * 0.22,
+      thickness: (isTree ? 2.1 : 0.9) * SCALE.root,
       isTip: true,
       age: 0,
       mycorrhizal: false,
@@ -2196,14 +2279,14 @@ export class TerrariumEngine {
 
   private tryNaturalColonization(): void {
     if (this.plants.length >= MAX_PLANTS - 14) return;
-    if (Math.random() > 0.2 + (this.params.seedDispersal / 100) * 0.8) return;
-    const x = 10 + Math.floor(Math.random() * (this.width - 20));
+    if (this.rng.plants.next() > 0.2 + (this.params.seedDispersal / 100) * 0.8) return;
+    const x = 10 + Math.floor(this.rng.plants.next() * (this.width - 20));
     const sy = this.surfaceY[x];
     if (sy >= this.height - 6) return;
     const sw = this.surfaceWater[x];
 
     if (sw > 3.5) {
-      this.tryGerminate(x, Math.random() < 0.55 ? 'anubias' : 'lily');
+      this.tryGerminate(x, this.rng.plants.next() < 0.55 ? 'anubias' : 'lily');
       return;
     }
     if (sw > 0.5) {
@@ -2217,16 +2300,16 @@ export class TerrariumEngine {
       org < 0.16
         ? 'moss'
         : org < 0.34
-          ? Math.random() < 0.55
+          ? this.rng.plants.next() < 0.55
             ? 'grass'
             : 'wildflower'
-          : Math.random() < 0.18
-            ? TREE_SPECIES[Math.floor(Math.random() * TREE_SPECIES.length)]
-            : Math.random() < 0.35
+          : this.rng.plants.next() < 0.18
+            ? TREE_SPECIES[Math.floor(this.rng.plants.next() * TREE_SPECIES.length)]
+            : this.rng.plants.next() < 0.35
               ? 'fern'
-              : Math.random() < 0.52
+              : this.rng.plants.next() < 0.52
                 ? 'shrub'
-                : Math.random() < 0.72
+                : this.rng.plants.next() < 0.72
                   ? 'grass'
                   : 'wildflower';
     this.tryGerminate(x, species);
@@ -2313,12 +2396,12 @@ export class TerrariumEngine {
     p.stage = computeGrowthStage(p.species, p.maturity, p.age);
 
     const growProb = fastInit ? 0.68 : 0.18 * growthFactor;
-    if (p.nodes.length < p.maxNodes && Math.random() < growProb * (fastInit ? 1 : dt * 4.5)) {
+    if (p.nodes.length < p.maxNodes && this.rng.plants.next() < growProb * (fastInit ? 1 : dt * 4.5)) {
       this.spawnShootSegment(p);
     }
 
     const maxRoots = TREE_SPECIES.includes(p.species) ? 44 : 18;
-    if (p.roots.length < maxRoots && Math.random() < (fastInit ? 0.5 : 0.11 * growthFactor * (fastInit ? 1 : dt * 4))) {
+    if (p.roots.length < maxRoots && this.rng.plants.next() < (fastInit ? 0.5 : 0.11 * growthFactor * (fastInit ? 1 : dt * 4))) {
       this.spawnRootSegment(p);
     }
 
@@ -2326,9 +2409,9 @@ export class TerrariumEngine {
     if (!fastInit && CLONAL_SPECIES.includes(p.species) && p.maturity >= 0.62 && this.plants.length < MAX_PLANTS) {
       p.cloneTimer -= dt * growthFactor;
       if (p.cloneTimer <= 0) {
-        p.cloneTimer = p.species === 'aspen' ? 24 + Math.random() * 20 : 18 + Math.random() * 18;
-        const spread = p.species === 'aspen' ? 14 + Math.random() * 16 : p.species === 'agave' ? 5 + Math.random() * 7 : 6 + Math.random() * 10;
-        const dir = Math.random() < 0.5 ? -1 : 1;
+        p.cloneTimer = p.species === 'aspen' ? 24 + this.rng.plants.next() * 20 : 18 + this.rng.plants.next() * 18;
+        const spread = p.species === 'aspen' ? 14 + this.rng.plants.next() * 16 : p.species === 'agave' ? 5 + this.rng.plants.next() * 7 : 6 + this.rng.plants.next() * 10;
+        const dir = this.rng.plants.next() < 0.5 ? -1 : 1;
         const cx = clamp(Math.floor(p.baseX + dir * spread), 5, this.width - 6);
         // Only clone if space isn't crowded by same species
         let crowded = false;
@@ -2341,7 +2424,7 @@ export class TerrariumEngine {
         }
         const needWater = p.species === 'anubias' || p.species === 'lily';
         if (!crowded && (!needWater || this.surfaceWater[cx] > 1.2)) {
-          const pup = this.spawnPlant(cx, p.species, 0.08, clamp(p.scale * (0.72 + Math.random() * 0.25), 0.65, 1.15));
+          const pup = this.spawnPlant(cx, p.species, 0.08, clamp((p.scale / plantScaleFor(p.species)) * (0.72 + this.rng.plants.next() * 0.25), 0.65, 1.15));
           if (pup) {
             pup.colonyId = p.colonyId;
             pup.motherId = p.id;
@@ -2358,17 +2441,17 @@ export class TerrariumEngine {
       const shedRate = (this.params.litterShedding / 100) * (1 + fallFactor * 2.2);
       p.litterTimer -= dt * shedRate;
       if (p.litterTimer <= 0) {
-        p.litterTimer = 8 + Math.random() * 12;
-        const leafNode = p.nodes[Math.floor(Math.random() * p.nodes.length)];
+        p.litterTimer = 8 + this.rng.plants.next() * 12;
+        const leafNode = p.nodes[Math.floor(this.rng.plants.next() * p.nodes.length)];
         if (leafNode && this.splashes.length < MAX_SPLASH) {
           this.splashes.push({
             x: leafNode.x,
             y: leafNode.y,
-            vx: this.getWindAt(leafNode.y) * 0.55 + (Math.random() - 0.5) * 3,
+            vx: this.getWindAt(leafNode.y) * 0.55 + (this.rng.plants.next() - 0.5) * 3,
             vy: 1.5,
             life: 0,
             maxLife: 14,
-            size: 1.05,
+            size: 1.05 * SCALE.particle,
             kind: leafNode.hasFlower ? 'petal' : 'litter',
             color: leafNode.hasFlower ? `hsl(${leafNode.flowerHue}, 68%, 74%)` : fallFactor > 0.35 ? '#b37a3b' : '#7b5f38',
             material: Material.Litter,
@@ -2388,7 +2471,7 @@ export class TerrariumEngine {
     // 1. OAK: Wide decurrent crown, gnarled horizontal sweeping limbs
     if (p.species === 'oak') {
       if (tips.length === 0) return;
-      const tip = tips[Math.floor(Math.random() * tips.length)];
+      const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
       const endX = tip.x + Math.cos(tip.angle) * tip.length;
       const endY = tip.y + Math.sin(tip.angle) * tip.length;
       if (endY < 16 || tip.depth >= 9) {
@@ -2396,10 +2479,10 @@ export class TerrariumEngine {
         return;
       }
       const depth = tip.depth + 1;
-      const fork = depth >= 2 && (Math.random() < 0.65 + branchBias * 0.3 || tip.isLeader);
+      const fork = depth >= 2 && (this.rng.plants.next() < 0.65 + branchBias * 0.3 || tip.isLeader);
       if (fork) {
-        const s = Math.random() < 0.5 ? 1 : -1;
-        const spread = 0.58 + Math.random() * 0.42;
+        const s = this.rng.plants.next() < 0.5 ? 1 : -1;
+        const spread = 0.58 + this.rng.plants.next() * 0.42;
         const a1 = lerp(tip.angle - s * spread * 0.72, -Math.PI * 0.5, photo * 0.6);
         const a2 = lerp(tip.angle + s * spread * 1.02, -Math.PI * 0.5, photo * 0.35);
         this.pushTreeNode(p, tip, endX, endY, depth, a1, 5.4 * p.scale * 0.88, Math.max(0.6, tip.thickness * 0.76), depth <= 4 ? 'branch' : 'twig', depth >= 3, s, 4.2 * p.scale, tip.isLeader);
@@ -2407,7 +2490,7 @@ export class TerrariumEngine {
           this.pushTreeNode(p, tip, endX, endY, depth, a2, 4.8 * p.scale * 0.82, Math.max(0.5, tip.thickness * 0.66), depth <= 4 ? 'branch' : 'twig', depth >= 3, -s, 4.0 * p.scale, false);
         }
       } else {
-        this.pushTreeNode(p, tip, endX, endY, depth, lerp(tip.angle + (Math.random() - 0.5) * 0.3, -Math.PI * 0.5, photo * 0.8), 5.6 * p.scale, Math.max(1.2, tip.thickness * 0.85), 'stem', false, 0, 3.0, true);
+        this.pushTreeNode(p, tip, endX, endY, depth, lerp(tip.angle + (this.rng.plants.next() - 0.5) * 0.3, -Math.PI * 0.5, photo * 0.8), 5.6 * p.scale, Math.max(1.2, tip.thickness * 0.85), 'stem', false, 0, 3.0, true);
       }
       tip.isTip = false;
       return;
@@ -2416,7 +2499,7 @@ export class TerrariumEngine {
     // 2. BIRCH & ASPEN: Tall slender pale-barked trunk (Aspen grows in clonal groves!)
     if (p.species === 'birch' || p.species === 'aspen') {
       if (tips.length === 0) return;
-      const tip = tips[Math.floor(Math.random() * tips.length)];
+      const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
       const endX = tip.x + Math.cos(tip.angle) * tip.length;
       const endY = tip.y + Math.sin(tip.angle) * tip.length;
       if (endY < 14 || tip.depth >= 9) {
@@ -2424,16 +2507,16 @@ export class TerrariumEngine {
         return;
       }
       const depth = tip.depth + 1;
-      if (depth >= 2 && Math.random() < 0.55 + branchBias * 0.35) {
-        const s = Math.random() < 0.5 ? 1 : -1;
+      if (depth >= 2 && this.rng.plants.next() < 0.55 + branchBias * 0.35) {
+        const s = this.rng.plants.next() < 0.5 ? 1 : -1;
         const a1 = lerp(tip.angle - s * 0.22, -Math.PI * 0.5, photo * 0.9);
-        const a2 = lerp(tip.angle + s * (0.48 + Math.random() * 0.25), -Math.PI * 0.5, photo * 0.55);
+        const a2 = lerp(tip.angle + s * (0.48 + this.rng.plants.next() * 0.25), -Math.PI * 0.5, photo * 0.55);
         this.pushTreeNode(p, tip, endX, endY, depth, a1, 5.8 * p.scale, Math.max(0.5, tip.thickness * 0.82), depth <= 4 ? 'stem' : 'twig', depth >= 3, s, 3.0 * p.scale, tip.isLeader);
         if (p.nodes.length < p.maxNodes) {
           this.pushTreeNode(p, tip, endX, endY, depth, a2, 4.4 * p.scale, Math.max(0.35, tip.thickness * 0.62), depth >= 4 ? 'weeping' : 'twig', depth >= 3, -s, 2.8 * p.scale, false);
         }
       } else {
-        this.pushTreeNode(p, tip, endX, endY, depth, lerp(tip.angle + (Math.random() - 0.5) * 0.16, -Math.PI * 0.5, photo), 6.2 * p.scale, Math.max(0.85, tip.thickness * 0.88), 'stem', false, 0, 2.4, true);
+        this.pushTreeNode(p, tip, endX, endY, depth, lerp(tip.angle + (this.rng.plants.next() - 0.5) * 0.16, -Math.PI * 0.5, photo), 6.2 * p.scale, Math.max(0.85, tip.thickness * 0.88), 'stem', false, 0, 2.4, true);
       }
       tip.isTip = false;
       return;
@@ -2452,13 +2535,13 @@ export class TerrariumEngine {
       }
       const depth = leader.depth + 1;
       // Extend central spire leader upward
-      this.pushTreeNode(p, leader, endX, endY, depth, -Math.PI * 0.5 + (Math.random() - 0.5) * 0.06, 5.2 * p.scale, Math.max(0.6, leader.thickness * 0.88), 'stem', depth >= 10, 0, 2.5 * p.scale, true);
+      this.pushTreeNode(p, leader, endX, endY, depth, -Math.PI * 0.5 + (this.rng.plants.next() - 0.5) * 0.06, 5.2 * p.scale, Math.max(0.6, leader.thickness * 0.88), 'stem', depth >= 10, 0, 2.5 * p.scale, true);
       // Spawn symmetric horizontal whorl pair shortening toward apex!
       if (depth >= 2 && p.nodes.length + 2 <= p.maxNodes) {
         const taper = Math.max(0.26, 1 - (depth - 2) * 0.088);
         const wLen = 11.5 * p.scale * taper;
         for (const side of [-1, 1]) {
-          const wAng = -Math.PI * 0.5 + side * (1.28 + (1 - taper) * 0.15 + Math.random() * 0.12);
+          const wAng = -Math.PI * 0.5 + side * (1.28 + (1 - taper) * 0.15 + this.rng.plants.next() * 0.12);
           p.nodes.push({
             id: p.nextNodeId++,
             x: endX,
@@ -2478,7 +2561,7 @@ export class TerrariumEngine {
             leafSize: 3.2 * p.scale * (0.6 + taper * 0.5),
             leafGrowth: 0.15,
             leafAngle: wAng,
-            leafPhase: Math.random() * Math.PI * 2,
+            leafPhase: this.rng.plants.next() * Math.PI * 2,
             hasFlower: false,
             flowerGrowth: 0,
             flowerHue: 0,
@@ -2496,7 +2579,7 @@ export class TerrariumEngine {
     // 4. WILLOW: Broad sweeping limbs sprouting long cascading pendulous trailing whips!
     if (p.species === 'willow') {
       if (tips.length === 0) return;
-      const tip = tips[Math.floor(Math.random() * tips.length)];
+      const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
       const endX = tip.x + Math.cos(tip.angle) * tip.length;
       const endY = tip.y + Math.sin(tip.angle) * tip.length;
       if (endY < 20 || tip.depth >= 9) {
@@ -2514,9 +2597,9 @@ export class TerrariumEngine {
             y: endY,
             parentId: tip.id,
             depth,
-            angle: Math.PI * 0.5 + (Math.random() - 0.5) * 0.18, // HANGS DOWNWARD!
+            angle: Math.PI * 0.5 + (this.rng.plants.next() - 0.5) * 0.18, // HANGS DOWNWARD!
             length: 1.0,
-            targetLength: (11 + Math.random() * 10) * p.scale,
+            targetLength: (11 + this.rng.plants.next() * 10) * p.scale,
             thickness: 0.42,
             age: 0,
             isTip: false,
@@ -2527,7 +2610,7 @@ export class TerrariumEngine {
             leafSize: 2.2 * p.scale,
             leafGrowth: 0.2,
             leafAngle: Math.PI * 0.5,
-            leafPhase: Math.random() * Math.PI * 2,
+            leafPhase: this.rng.plants.next() * Math.PI * 2,
             hasFlower: false,
             flowerGrowth: 0,
             flowerHue: 0,
@@ -2540,7 +2623,7 @@ export class TerrariumEngine {
         tip.isTip = false;
         return;
       }
-      const s = Math.random() < 0.5 ? 1 : -1;
+      const s = this.rng.plants.next() < 0.5 ? 1 : -1;
       const a1 = lerp(tip.angle - s * 0.42, -Math.PI * 0.5, photo * 0.5);
       const a2 = lerp(tip.angle + s * 0.65, -Math.PI * 0.5, photo * 0.3);
       this.pushTreeNode(p, tip, endX, endY, depth, a1, 5.2 * p.scale, Math.max(0.7, tip.thickness * 0.78), 'branch', false, s, 3.2, tip.isLeader);
@@ -2555,16 +2638,16 @@ export class TerrariumEngine {
     if (p.species === 'shrub' || p.species === 'bush') {
       const count = p.nodes.length;
       const side = count % 2 === 0 ? -1 : 1;
-      const angle = -Math.PI * 0.5 + side * (0.2 + Math.random() * 0.95);
+      const angle = -Math.PI * 0.5 + side * (0.2 + this.rng.plants.next() * 0.95);
       p.nodes.push({
         id: p.nextNodeId++,
-        x: p.baseX + (Math.random() - 0.5) * 4.5,
+        x: p.baseX + (this.rng.plants.next() - 0.5) * 4.5,
         y: p.baseY,
         parentId: p.nodes[0].id,
         depth: 1,
         angle,
         length: 0.8,
-        targetLength: (p.species === 'bush' ? 6.5 : 8.2) * p.scale * (0.65 + Math.random() * 0.55),
+        targetLength: (p.species === 'bush' ? 6.5 : 8.2) * p.scale * (0.65 + this.rng.plants.next() * 0.55),
         thickness: 0.65,
         age: 0,
         isTip: false,
@@ -2575,12 +2658,12 @@ export class TerrariumEngine {
         leafSize: 3.1 * p.scale,
         leafGrowth: 0.15,
         leafAngle: angle,
-        leafPhase: Math.random() * Math.PI * 2,
-        hasFlower: p.species === 'bush' && Math.random() < 0.35,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
+        hasFlower: p.species === 'bush' && this.rng.plants.next() < 0.35,
         flowerGrowth: 0.1,
         flowerHue: p.flowerHue,
         flowerPetals: 5,
-        hasBerry: p.species === 'bush' && Math.random() < 0.42,
+        hasBerry: p.species === 'bush' && this.rng.plants.next() < 0.42,
         senescence: 0,
         seedDropped: false,
         depthFactor: 0.6,
@@ -2599,7 +2682,7 @@ export class TerrariumEngine {
         angle = -Math.PI * 0.5 + Math.sin(p.nodes.length * 1.1) * 0.48;
       } else {
         const dir = p.id % 2 === 0 ? 1 : -1;
-        angle = dir < 0 ? Math.PI + (Math.random() - 0.5) * 0.45 : (Math.random() - 0.5) * 0.45;
+        angle = dir < 0 ? Math.PI + (this.rng.plants.next() - 0.5) * 0.45 : (this.rng.plants.next() - 0.5) * 0.45;
         vy = Math.min(vy, this.surfaceY[clamp(Math.floor(vx), 0, this.width - 1)] - 0.4);
       }
       p.nodes.push({
@@ -2610,7 +2693,7 @@ export class TerrariumEngine {
         depth: p.nodes.length,
         angle,
         length: 0.6,
-        targetLength: 3.1 + Math.random() * 1.4,
+        targetLength: (3.1 + this.rng.plants.next() * 1.4) * p.scale,
         thickness: 0.46,
         age: 0,
         isTip: true,
@@ -2618,10 +2701,10 @@ export class TerrariumEngine {
         kind: 'vineSeg',
         hasLeaf: true,
         leafSide: p.nodes.length % 2 === 0 ? -1 : 1,
-        leafSize: 2.8,
+        leafSize: 2.8 * p.scale,
         leafGrowth: 0.15,
         leafAngle: angle + (p.nodes.length % 2 === 0 ? -0.9 : 0.9),
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: false,
         flowerGrowth: 0,
         flowerHue: 0,
@@ -2657,7 +2740,7 @@ export class TerrariumEngine {
           leafSize: 2.0,
           leafGrowth: 1,
           leafAngle: -Math.PI * 0.5,
-          leafPhase: Math.random() * Math.PI * 2,
+          leafPhase: this.rng.plants.next() * Math.PI * 2,
           hasFlower: true,
           flowerGrowth: 0.12,
           flowerHue: 46,
@@ -2690,7 +2773,7 @@ export class TerrariumEngine {
         leafSize: 2.4 * p.scale,
         leafGrowth: 0.25,
         leafAngle: angle,
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: false,
         flowerGrowth: 0,
         flowerHue: 0,
@@ -2705,16 +2788,16 @@ export class TerrariumEngine {
     // 7. ANUBIAS: Glossy dark-emerald broad spade-leaf rosette growing submerged in ponds!
     if (p.species === 'anubias') {
       const side = p.nodes.length % 2 === 0 ? -1 : 1;
-      const angle = -Math.PI * 0.5 + side * (0.18 + Math.random() * 0.85);
+      const angle = -Math.PI * 0.5 + side * (0.18 + this.rng.plants.next() * 0.85);
       p.nodes.push({
         id: p.nextNodeId++,
-        x: p.baseX + (Math.random() - 0.5) * 2.2,
+        x: p.baseX + (this.rng.plants.next() - 0.5) * 2.2,
         y: p.baseY,
         parentId: p.nodes[0].id,
         depth: 1,
         angle,
         length: 0.6,
-        targetLength: (3.2 + Math.random() * 3.2) * p.scale,
+        targetLength: (3.2 + this.rng.plants.next() * 3.2) * p.scale,
         thickness: 0.55,
         age: 0,
         isTip: false,
@@ -2725,7 +2808,7 @@ export class TerrariumEngine {
         leafSize: 4.8 * p.scale,
         leafGrowth: 0.2,
         leafAngle: angle,
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: false,
         flowerGrowth: 0,
         flowerHue: 0,
@@ -2741,7 +2824,7 @@ export class TerrariumEngine {
     if (p.species === 'lily') {
       const side = p.nodes.length % 2 === 0 ? -1 : 1;
       const sw = Math.max(4, this.surfaceWater[clamp(Math.floor(p.baseX), 0, this.width - 1)]);
-      const angle = -Math.PI * 0.5 + side * (0.08 + Math.random() * 0.34);
+      const angle = -Math.PI * 0.5 + side * (0.08 + this.rng.plants.next() * 0.34);
       p.nodes.push({
         id: p.nextNodeId++,
         x: p.baseX,
@@ -2761,7 +2844,7 @@ export class TerrariumEngine {
         leafSize: 5.5 * p.scale,
         leafGrowth: 0.2,
         leafAngle: 0,
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: p.nodes.length % 3 === 1,
         flowerGrowth: 0.1,
         flowerHue: p.flowerHue,
@@ -2776,16 +2859,16 @@ export class TerrariumEngine {
     // 9. REED: Tall gracefully arching shoreline sedges with seed plumes
     if (p.species === 'reed') {
       const side = p.nodes.length % 2 === 0 ? -1 : 1;
-      const angle = -Math.PI * 0.5 + side * (0.06 + Math.random() * 0.26);
+      const angle = -Math.PI * 0.5 + side * (0.06 + this.rng.plants.next() * 0.26);
       p.nodes.push({
         id: p.nextNodeId++,
-        x: p.baseX + (Math.random() - 0.5) * 2.4,
+        x: p.baseX + (this.rng.plants.next() - 0.5) * 2.4,
         y: p.baseY,
         parentId: p.nodes[0].id,
         depth: 1,
         angle,
         length: 1.0,
-        targetLength: (14 + Math.random() * 11) * p.scale,
+        targetLength: (14 + this.rng.plants.next() * 11) * p.scale,
         thickness: 0.45,
         age: 0,
         isTip: false,
@@ -2796,8 +2879,8 @@ export class TerrariumEngine {
         leafSize: 1.0,
         leafGrowth: 1,
         leafAngle: angle,
-        leafPhase: Math.random() * Math.PI * 2,
-        hasFlower: Math.random() < 0.5,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
+        hasFlower: this.rng.plants.next() < 0.5,
         flowerGrowth: 0.1,
         flowerHue: 38,
         flowerPetals: 3,
@@ -2813,13 +2896,13 @@ export class TerrariumEngine {
       const side = p.nodes.length % 2 === 0 ? -1 : 1;
       p.nodes.push({
         id: p.nextNodeId++,
-        x: p.baseX + (Math.random() - 0.5) * 4.5,
+        x: p.baseX + (this.rng.plants.next() - 0.5) * 4.5,
         y: p.baseY,
         parentId: p.nodes[0].id,
         depth: 1,
-        angle: -Math.PI * 0.5 + side * (0.08 + Math.random() * 0.42),
+        angle: -Math.PI * 0.5 + side * (0.08 + this.rng.plants.next() * 0.42),
         length: 0.5,
-        targetLength: (4.6 + Math.random() * 4.5) * p.scale,
+        targetLength: (4.6 + this.rng.plants.next() * 4.5) * p.scale,
         thickness: 0.35,
         age: 0,
         isTip: false,
@@ -2830,7 +2913,7 @@ export class TerrariumEngine {
         leafSize: 1,
         leafGrowth: 1,
         leafAngle: 0,
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: false,
         flowerGrowth: 0,
         flowerHue: 0,
@@ -2847,16 +2930,16 @@ export class TerrariumEngine {
       const count = p.nodes.length;
       const side = count % 2 === 0 ? -1 : 1;
       const tier = Math.floor(count / 2);
-      const angle = -Math.PI * 0.5 + side * (0.28 + Math.min(0.9, tier * 0.15 + Math.random() * 0.14));
+      const angle = -Math.PI * 0.5 + side * (0.28 + Math.min(0.9, tier * 0.15 + this.rng.plants.next() * 0.14));
       p.nodes.push({
         id: p.nextNodeId++,
-        x: p.baseX + side * (Math.random() * 1.1),
+        x: p.baseX + side * (this.rng.plants.next() * 1.1),
         y: p.baseY,
         parentId: p.nodes[0].id,
         depth: 1,
         angle,
         length: 0.8,
-        targetLength: (10 + Math.random() * 7 + tier * 0.9) * p.scale,
+        targetLength: (10 + this.rng.plants.next() * 7 + tier * 0.9) * p.scale,
         thickness: 0.72,
         age: 0,
         isTip: false,
@@ -2867,7 +2950,7 @@ export class TerrariumEngine {
         leafSize: 2.3 * p.scale,
         leafGrowth: 0.08,
         leafAngle: angle,
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: false,
         flowerGrowth: 0,
         flowerHue: 0,
@@ -2882,35 +2965,35 @@ export class TerrariumEngine {
     // 12. WILDFLOWER
     if (p.species === 'wildflower') {
       if (tips.length === 0) return;
-      const tip = tips[Math.floor(Math.random() * tips.length)];
+      const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
       const endX = tip.x + Math.cos(tip.angle) * tip.length;
       const endY = tip.y + Math.sin(tip.angle) * tip.length;
       const depth = tip.depth + 1;
-      const willFlower = depth >= 3 || (depth === 2 && Math.random() < 0.45);
+      const willFlower = depth >= 3 || (depth === 2 && this.rng.plants.next() < 0.45);
       p.nodes.push({
         id: p.nextNodeId++,
         x: endX,
         y: endY,
         parentId: tip.id,
         depth,
-        angle: lerp(tip.angle + (Math.random() - 0.5) * 0.52, -Math.PI * 0.5, 0.28),
+        angle: lerp(tip.angle + (this.rng.plants.next() - 0.5) * 0.52, -Math.PI * 0.5, 0.28),
         length: 0.5,
-        targetLength: (3.8 + Math.random() * 2.2) * p.scale,
+        targetLength: (3.8 + this.rng.plants.next() * 2.2) * p.scale,
         thickness: Math.max(0.35, 0.72 - depth * 0.09),
         age: 0,
         isTip: !willFlower && depth < 4,
         isLeader: false,
         kind: 'flowerStem',
-        hasLeaf: !willFlower || Math.random() < 0.6,
+        hasLeaf: !willFlower || this.rng.plants.next() < 0.6,
         leafSide: depth % 2 === 0 ? -1 : 1,
         leafSize: 2.6 * p.scale,
         leafGrowth: 0.1,
         leafAngle: tip.angle + (depth % 2 === 0 ? -0.9 : 0.9),
-        leafPhase: Math.random() * Math.PI * 2,
+        leafPhase: this.rng.plants.next() * Math.PI * 2,
         hasFlower: willFlower,
         flowerGrowth: 0.05,
-        flowerHue: p.flowerHue + (Math.random() - 0.5) * 18,
-        flowerPetals: 5 + Math.floor(Math.random() * 4),
+        flowerHue: p.flowerHue + (this.rng.plants.next() - 0.5) * 18,
+        flowerPetals: 5 + Math.floor(this.rng.plants.next() * 4),
         senescence: 0,
         seedDropped: false,
         depthFactor: depth / 4,
@@ -2920,7 +3003,7 @@ export class TerrariumEngine {
     }
 
     // 13. MOSS cushion creeping across rock & soil
-    const spreadX = (Math.random() - 0.5) * 18;
+    const spreadX = (this.rng.plants.next() - 0.5) * 18 * p.scale;
     const mx = clamp(p.baseX + spreadX, 2, this.width - 3);
     const my = this.surfaceY[Math.floor(mx)];
     if (Math.abs(my - p.baseY) > 10) return;
@@ -2930,9 +3013,9 @@ export class TerrariumEngine {
       y: my,
       parentId: p.nodes[0].id,
       depth: 1,
-      angle: -Math.PI * 0.5 + (Math.random() - 0.5) * 0.55,
+      angle: -Math.PI * 0.5 + (this.rng.plants.next() - 0.5) * 0.55,
       length: 0.4,
-      targetLength: 1.8 + Math.random() * 2.2,
+      targetLength: (1.8 + this.rng.plants.next() * 2.2) * p.scale,
       thickness: 0.5,
       age: 0,
       isTip: false,
@@ -2940,10 +3023,10 @@ export class TerrariumEngine {
       kind: 'mossStalk',
       hasLeaf: true,
       leafSide: 1,
-      leafSize: 1.1,
+      leafSize: 1.1 * p.scale,
       leafGrowth: 0.2,
       leafAngle: -Math.PI * 0.5,
-      leafPhase: Math.random() * Math.PI * 2,
+      leafPhase: this.rng.plants.next() * Math.PI * 2,
       hasFlower: false,
       flowerGrowth: 0,
       flowerHue: 0,
@@ -2988,7 +3071,7 @@ export class TerrariumEngine {
       leafSize,
       leafGrowth: 0.08,
       leafAngle: angle + leafSide * 0.45,
-      leafPhase: Math.random() * Math.PI * 2,
+      leafPhase: this.rng.plants.next() * Math.PI * 2,
       hasFlower: false,
       flowerGrowth: 0,
       flowerHue: p.flowerHue,
@@ -3002,13 +3085,13 @@ export class TerrariumEngine {
   private spawnRootSegment(p: Plant): void {
     const tips = p.roots.filter((r) => r.isTip && r.depth < (TREE_SPECIES.includes(p.species) ? 14 : 7));
     if (tips.length === 0) return;
-    const tip = tips[Math.floor(Math.random() * tips.length)];
-    let bestAngle = tip.angle + (Math.random() - 0.5) * 0.7;
+    const tip = tips[Math.floor(this.rng.plants.next() * tips.length)];
+    let bestAngle = tip.angle + (this.rng.plants.next() - 0.5) * 0.7;
     let bestScore = -999;
-    const len = TREE_SPECIES.includes(p.species) ? 3.8 : 2.5;
+    const len = (TREE_SPECIES.includes(p.species) ? 3.8 : 2.5) * SCALE.root;
 
     for (let c = 0; c < 4; c++) {
-      const cand = tip.angle + (Math.random() - 0.5) * 1.25;
+      const cand = tip.angle + (this.rng.plants.next() - 0.5) * 1.25;
       const nx = clamp(tip.x + Math.cos(cand) * len, 2, this.width - 3);
       const ny = clamp(tip.y + Math.sin(cand) * len, this.surfaceY[Math.floor(nx)] + 1, this.height - 5);
       const mat = this.material[this.idx(Math.floor(nx), Math.floor(ny))];
@@ -3034,7 +3117,7 @@ export class TerrariumEngine {
       parentId: tip.id,
       depth: tip.depth + 1,
       angle: bestAngle,
-      thickness: Math.max(0.32, tip.thickness * 0.87),
+      thickness: Math.max(0.26, tip.thickness * 0.87),
       isTip: true,
       age: 0,
       mycorrhizal: this.myceliumField[this.idx(Math.floor(nx), Math.floor(ny))] > 0.22,
@@ -3054,33 +3137,33 @@ export class TerrariumEngine {
       for (let i = 0; i < 12; i++) {
         if (this.rain.length < MAX_RAIN) {
           this.rain.push({
-            x: clamp(gx + (Math.random() - 0.5) * 24, 0, this.width - 1),
-            y: Math.max(0, gy - 6 + (Math.random() - 0.5) * 8),
+            x: clamp(gx + (this.rng.ecology.next() - 0.5) * 20, 0, this.width - 1),
+            y: Math.max(0, gy - 6 + (this.rng.ecology.next() - 0.5) * 8),
             vx: this.getWindAt(gy) * 0.5,
-            vy: 42 + Math.random() * 16,
-            size: 1.0 + Math.random() * 0.6,
+            vy: 42 + this.rng.ecology.next() * 16,
+            size: (1.0 + this.rng.ecology.next() * 0.6) * SCALE.rain,
             alpha: 0.68,
             water: 0.55,
           });
         }
       }
     } else if (tool === 'water') {
-      for (let dx = -6; dx <= 6; dx++) {
+      for (let dx = -5; dx <= 5; dx++) {
         const x = clamp(cx + dx, 0, this.width - 1);
-        this.surfaceWater[x] = Math.min(36, this.surfaceWater[x] + 0.55 * (1 - Math.abs(dx) / 7));
+        this.surfaceWater[x] = Math.min(36, this.surfaceWater[x] + 0.55 * (1 - Math.abs(dx) / 6));
       }
     } else if (tool === 'sediment') {
       for (let i = 0; i < 10; i++) {
         if (this.splashes.length < MAX_SPLASH) {
-          const mat = Math.random() < 0.52 ? Material.Sand : Math.random() < 0.6 ? Material.Clay : Material.Loam;
+          const mat = this.rng.ecology.next() < 0.52 ? Material.Sand : this.rng.ecology.next() < 0.6 ? Material.Clay : Material.Loam;
           this.splashes.push({
-            x: clamp(gx + (Math.random() - 0.5) * 14, 2, this.width - 3),
-            y: Math.min(this.surfaceY[cx] - 3, gy + (Math.random() - 0.5) * 5),
-            vx: (Math.random() - 0.5) * 6,
-            vy: 14 + Math.random() * 8,
+            x: clamp(gx + (this.rng.ecology.next() - 0.5) * 14, 2, this.width - 3),
+            y: Math.min(this.surfaceY[cx] - 3, gy + (this.rng.ecology.next() - 0.5) * 5),
+            vx: (this.rng.ecology.next() - 0.5) * 6,
+            vy: 14 + this.rng.ecology.next() * 8,
             life: 0,
             maxLife: 10,
-            size: 1.2,
+            size: 1.2 * SCALE.particle,
             kind: 'sediment',
             color: mat === Material.Sand ? '#c0a276' : mat === Material.Clay ? '#957253' : '#5e4b39',
             material: mat,
@@ -3093,15 +3176,15 @@ export class TerrariumEngine {
       for (let i = 0; i < 9; i++) {
         if (this.splashes.length < MAX_SPLASH) {
           this.splashes.push({
-            x: clamp(gx + (Math.random() - 0.5) * 16, 2, this.width - 3),
-            y: Math.min(this.surfaceY[cx] - 2, gy + (Math.random() - 0.5) * 5),
-            vx: (Math.random() - 0.5) * 7,
-            vy: 6 + Math.random() * 5,
+            x: clamp(gx + (this.rng.ecology.next() - 0.5) * 16, 2, this.width - 3),
+            y: Math.min(this.surfaceY[cx] - 2, gy + (this.rng.ecology.next() - 0.5) * 5),
+            vx: (this.rng.ecology.next() - 0.5) * 7,
+            vy: 6 + this.rng.ecology.next() * 5,
             life: 0,
             maxLife: 10,
-            size: 1.15,
+            size: 1.15 * SCALE.particle,
             kind: 'litter',
-            color: Math.random() < 0.5 ? '#82613b' : '#5d6b3d',
+            color: this.rng.ecology.next() < 0.5 ? '#82613b' : '#5d6b3d',
             material: Material.Litter,
             organic: 0.96,
             mineral: 0.52,
@@ -3109,7 +3192,7 @@ export class TerrariumEngine {
         }
       }
     } else if (tool === 'excavate') {
-      const r = 7;
+      const r = 6;
       for (let dy = -r; dy <= r; dy++) {
         for (let dx = -r; dx <= r; dx++) {
           if (dx * dx + dy * dy <= r * r) {
@@ -3135,7 +3218,7 @@ export class TerrariumEngine {
       this.soilDirty = true;
     } else if (tool === 'worm' && isClick) {
       this.spawnWorm(cx, Math.max(this.surfaceY[cx] + 3, cy));
-      this.spawnSpringtail(cx + (Math.random() - 0.5) * 6);
+      this.spawnSpringtail(cx + (this.rng.ecology.next() - 0.5) * 6);
     } else if (tool === 'fauna' && isClick) {
       this.spawnFaunaBrush(this.activeFaunaBrush, cx, cy);
     } else if (tool === 'plant' && isClick) {
@@ -3165,6 +3248,232 @@ export class TerrariumEngine {
       oxygen: Math.round(this.oxygenField[i] * 100),
       burrow: Math.round(this.burrowField[i] * 100),
     };
+  }
+
+
+  // ---------------- SNAPSHOT SAVE / LOAD ----------------
+
+  /** Serialise the full world to a versioned, JSON-safe snapshot. */
+  serializeSnapshot(): WorldSnapshot {
+    const round = (arr: Float32Array) => Array.from(arr, (v) => Math.round(v * 1000) / 1000);
+    return {
+      kind: SNAPSHOT_KIND,
+      version: SNAPSHOT_VERSION,
+      savedAt: new Date().toISOString(),
+      seed: this.seed,
+      preset: this.preset,
+      params: { ...this.params },
+      simTime: this.simTime,
+      strataClock: this.strataClock,
+      rngStates: rngStreamStates(this.rng),
+      counters: {
+        nextHyphaId: this.nextHyphaId,
+        nextColonyId: this.nextColonyId,
+        nextMushroomId: this.nextMushroomId,
+        nextPlantId: this.nextPlantId,
+        nextFaunaId: this.nextFaunaId,
+        initialSolidCells: this.initialSolidCells,
+        solidCells: this.solidCells,
+      },
+      timers: {
+        sedAccumulator: this.sedAccumulator,
+        rainAccumulator: this.rainAccumulator,
+        hydroTimer: this.hydroTimer,
+        bioTimer: this.bioTimer,
+        plantTimer: this.plantTimer,
+        mycoTimer: this.mycoTimer,
+        faunaTimer: this.faunaTimer,
+        seedRainTimer: this.seedRainTimer,
+        windPhase: this.windPhase,
+        hydroRowCursor: this.hydroRowCursor,
+      },
+      activeFaunaBrush: this.activeFaunaBrush,
+      width: this.width,
+      height: this.height,
+      fields: {
+        material: encodeBytes(this.material),
+        moisture: encodeBytes(quantise01(this.moisture)),
+        organic: encodeBytes(quantise01(this.organic)),
+        nutrients: encodeBytes(quantise01(this.nutrients)),
+        compaction: encodeBytes(quantise01(this.compaction)),
+        ph: encodeBytes(quantisePh(this.phField)),
+        oxygen: encodeBytes(quantise01(this.oxygenField)),
+        mycelium: encodeBytes(quantise01(this.myceliumField)),
+        burrow: encodeBytes(quantise01(this.burrowField)),
+        strata: encodeBytes(quantise01(this.strataLayer)),
+      },
+      surfaceWater: round(this.surfaceWater),
+      rootStabilization: round(this.rootStabilization),
+      // Deep-copied with floats rounded to 4dp: keeps the snapshot detached
+      // from live entities and roughly halves the JSON size.
+      entities: JSON.parse(
+        JSON.stringify(
+          {
+            rain: this.rain as unknown[],
+        splashes: this.splashes as unknown[],
+        spores: this.spores as unknown[],
+        hyphae: this.hyphae as unknown[],
+        pulses: this.pulses as unknown[],
+        mushrooms: this.mushrooms as unknown[],
+        plants: this.plants as unknown[],
+        worms: this.worms as unknown[],
+        wormCocoons: this.wormCocoons as unknown[],
+        flatworms: this.flatworms as unknown[],
+        springtails: this.springtails as unknown[],
+        slugs: this.slugs as unknown[],
+        snails: this.snails as unknown[],
+        arthropods: this.arthropods as unknown[],
+        mammals: this.mammals as unknown[],
+        wombatScats: this.wombatScats as unknown[],
+        frogs: this.frogs as unknown[],
+        robins: this.robins as unknown[],
+        pondCritters: this.pondCritters as unknown[],
+            pollinators: this.pollinators as unknown[],
+          },
+          (_key, value: unknown) =>
+            typeof value === 'number' && !Number.isInteger(value)
+              ? Math.round(value * 10000) / 10000
+              : value,
+        ),
+      ) as Record<string, unknown[]>,
+    };
+  }
+
+  /**
+   * Restore a snapshot produced by serializeSnapshot(). Validates everything
+   * before mutating the world, so corrupt/incompatible data leaves the
+   * current world untouched. Throws SnapshotError on bad input.
+   */
+  restoreSnapshot(input: string | unknown): WorldSnapshot {
+    const snap = parseSnapshot(input);
+    if (snap.width !== this.width || snap.height !== this.height) {
+      throw new SnapshotError(
+        `Snapshot world is ${snap.width}x${snap.height}, this build is ${this.width}x${this.height}`,
+      );
+    }
+    const size = this.size;
+    // Decode/validate all fields first.
+    const material = decodeBytes(snap.fields.material, size, 'material');
+    const moisture = decodeBytes(snap.fields.moisture, size, 'moisture');
+    const organic = decodeBytes(snap.fields.organic, size, 'organic');
+    const nutrients = decodeBytes(snap.fields.nutrients, size, 'nutrients');
+    const compaction = decodeBytes(snap.fields.compaction, size, 'compaction');
+    const ph = decodeBytes(snap.fields.ph, size, 'ph');
+    const oxygen = decodeBytes(snap.fields.oxygen, size, 'oxygen');
+    const mycelium = decodeBytes(snap.fields.mycelium, size, 'mycelium');
+    const burrow = decodeBytes(snap.fields.burrow, size, 'burrow');
+    const strata = decodeBytes(snap.fields.strata, size, 'strata');
+    const grain = snap.fields.grain ? decodeBytes(snap.fields.grain, size, 'grain') : null;
+    if (snap.surfaceWater.length !== this.width || snap.rootStabilization.length !== this.width) {
+      throw new SnapshotError('Snapshot surface data has the wrong width');
+    }
+    for (const value of [...snap.surfaceWater, ...snap.rootStabilization]) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new SnapshotError('Snapshot surface data contains a non-finite value');
+      }
+    }
+    const entityKeys = [
+      'rain', 'splashes', 'spores', 'hyphae', 'pulses', 'mushrooms', 'plants',
+      'worms', 'wormCocoons', 'flatworms', 'springtails', 'slugs', 'snails',
+      'arthropods', 'mammals', 'wombatScats', 'frogs', 'robins', 'pondCritters',
+      'pollinators',
+    ] as const;
+    for (const key of entityKeys) {
+      if (!Array.isArray(snap.entities[key])) {
+        throw new SnapshotError(`Snapshot is missing entity list "${key}"`);
+      }
+    }
+    // Validate RNG states without applying them yet.
+    const probeStreams = createRngStreams(snap.seed, snap.preset);
+    restoreRngStreams(probeStreams, snap.rngStates);
+
+    // Everything validated: apply.
+    this.seed = normaliseSeed(snap.seed);
+    this.preset = snap.preset;
+    this.rng = probeStreams;
+    this.params = { ...DEFAULT_PARAMS, ...snap.params };
+    this.simTime = snap.simTime;
+    this.strataClock = snap.strataClock;
+    this.accumulator = 0;
+    this.material.set(material);
+    dequantise01(moisture, this.moisture);
+    dequantise01(organic, this.organic);
+    dequantise01(nutrients, this.nutrients);
+    dequantise01(compaction, this.compaction);
+    dequantisePh(ph, this.phField);
+    dequantise01(oxygen, this.oxygenField);
+    dequantise01(mycelium, this.myceliumField);
+    dequantise01(burrow, this.burrowField);
+    dequantise01(strata, this.strataLayer);
+    if (grain) {
+      dequantise01(grain, this.grainSeed);
+    } else {
+      for (let i = 0; i < this.size; i++) {
+        const x = i % this.width;
+        const y = (i / this.width) | 0;
+        this.grainSeed[i] = hash2D(x * 1.31, y * 1.73);
+      }
+    }
+    this.surfaceWater.set(snap.surfaceWater);
+    this.rootStabilization.set(snap.rootStabilization);
+    this.recomputeSurfaceHeights();
+
+    const e = snap.entities;
+    this.rain = e.rain as RainDrop[];
+    this.splashes = e.splashes as SplashParticle[];
+    this.spores = e.spores as SporeParticle[];
+    this.hyphae = e.hyphae as HyphaNode[];
+    this.pulses = e.pulses as HyphaPulse[];
+    this.mushrooms = e.mushrooms as Mushroom[];
+    this.plants = e.plants as Plant[];
+    this.worms = e.worms as Earthworm[];
+    this.wormCocoons = e.wormCocoons as WormCocoon[];
+    this.flatworms = e.flatworms as Flatworm[];
+    this.springtails = e.springtails as Springtail[];
+    this.slugs = e.slugs as Slug[];
+    this.snails = e.snails as Snail[];
+    this.arthropods = e.arthropods as Arthropod[];
+    this.mammals = e.mammals as Mammal[];
+    this.wombatScats = e.wombatScats as WombatScat[];
+    this.frogs = e.frogs as Frog[];
+    this.robins = e.robins as Robin[];
+    this.pondCritters = e.pondCritters as PondCritter[];
+    this.pollinators = e.pollinators as Pollinator[];
+
+    this.hyphaMap.clear();
+    this.hyphaChildren.clear();
+    for (const h of this.hyphae) {
+      this.hyphaMap.set(h.id, h);
+      if (h.parentId !== null) {
+        let arr = this.hyphaChildren.get(h.parentId);
+        if (!arr) {
+          arr = [];
+          this.hyphaChildren.set(h.parentId, arr);
+        }
+        arr.push(h.id);
+      }
+    }
+
+    this.nextHyphaId = snap.counters.nextHyphaId;
+    this.nextColonyId = snap.counters.nextColonyId;
+    this.nextMushroomId = snap.counters.nextMushroomId;
+    this.nextPlantId = snap.counters.nextPlantId;
+    this.nextFaunaId = snap.counters.nextFaunaId;
+    this.initialSolidCells = snap.counters.initialSolidCells;
+    this.solidCells = snap.counters.solidCells;
+    this.sedAccumulator = snap.timers.sedAccumulator;
+    this.rainAccumulator = snap.timers.rainAccumulator;
+    this.hydroTimer = snap.timers.hydroTimer;
+    this.bioTimer = snap.timers.bioTimer;
+    this.plantTimer = snap.timers.plantTimer;
+    this.mycoTimer = snap.timers.mycoTimer;
+    this.faunaTimer = snap.timers.faunaTimer;
+    this.seedRainTimer = snap.timers.seedRainTimer;
+    this.windPhase = snap.timers.windPhase;
+    this.hydroRowCursor = snap.timers.hydroRowCursor;
+    this.activeFaunaBrush = snap.activeFaunaBrush as FaunaBrushId;
+    this.soilDirty = true;
+    return snap;
   }
 
   computeMetrics(): SimMetrics {

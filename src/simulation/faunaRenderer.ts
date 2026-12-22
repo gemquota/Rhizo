@@ -1,4 +1,5 @@
 import type { TerrariumEngine } from './engine';
+import { SCALE } from './scale';
 import { ViewLayer } from './types';
 
 export function renderEcosystemFauna(
@@ -10,6 +11,12 @@ export function renderEcosystemFauna(
 ): void {
   const subAlpha = layer === 'mycelium' ? 0.55 : 0.94;
   const s = Math.max(0.75, Math.min(2.2, sx / 3.4));
+  // Per-category body scales (see scale.ts). Minimums keep tiny fauna readable.
+  const sMammal = s * SCALE.mammal;
+  const sBirdFrog = s * SCALE.birdFrog;
+  const sArthropod = s * SCALE.arthropod;
+  const sMollusk = s * SCALE.mollusk;
+  const sMicro = s * SCALE.microfauna;
 
   // 1. Wombat arched burrow silhouettes (dark earthen chambers)
   ctx.save();
@@ -19,9 +26,9 @@ export function renderEcosystemFauna(
     const by = m.burrowY * sy;
     ctx.fillStyle = 'rgba(14, 11, 9, 0.72)';
     ctx.beginPath();
-    ctx.ellipse(bx, by + 1 * s, 5.2 * sx * 0.36, 3.2 * sy * 0.36, 0, Math.PI, Math.PI * 2);
-    ctx.lineTo(bx + 5.2 * sx * 0.36, by + 2.5 * sy * 0.36);
-    ctx.lineTo(bx - 5.2 * sx * 0.36, by + 2.5 * sy * 0.36);
+    ctx.ellipse(bx, by + 1 * sMammal, 5.2 * sx * 0.36 * SCALE.mammal, 3.2 * sy * 0.36 * SCALE.mammal, 0, Math.PI, Math.PI * 2);
+    ctx.lineTo(bx + 5.2 * sx * 0.36 * SCALE.mammal, by + 2.5 * sy * 0.36 * SCALE.mammal);
+    ctx.lineTo(bx - 5.2 * sx * 0.36 * SCALE.mammal, by + 2.5 * sy * 0.36 * SCALE.mammal);
     ctx.closePath();
     ctx.fill();
   }
@@ -33,7 +40,7 @@ export function renderEcosystemFauna(
     const prog = Math.min(1, c.incubation / Math.max(1, c.duration));
     const cx = c.x * sx;
     const cy = c.y * sy;
-    const r = (1.5 + prog * 0.5) * s;
+    const r = (1.5 + prog * 0.5) * sMicro;
     ctx.fillStyle = `rgba(232, 184, 78, ${0.72 + prog * 0.24})`;
     ctx.beginPath();
     ctx.ellipse(cx, cy, r * 1.35, r * 0.9, 0.25, 0, Math.PI * 2);
@@ -110,13 +117,13 @@ export function renderEcosystemFauna(
       else ctx.lineTo(seg.x * sx, seg.y * sy);
     }
     ctx.strokeStyle = `hsla(${f.hue}, 42%, 42%, ${subAlpha})`;
-    ctx.lineWidth = 3.2 * s;
+    ctx.lineWidth = 3.2 * sMollusk;
     ctx.lineCap = 'round';
     ctx.stroke();
 
     // Dark dorsal hunting stripe
     ctx.strokeStyle = `rgba(38, 28, 18, ${0.85 * subAlpha})`;
-    ctx.lineWidth = 0.9 * s;
+    ctx.lineWidth = 0.9 * sMollusk;
     ctx.stroke();
 
     // Unmistakable crescent hammerhead spade!
@@ -126,7 +133,7 @@ export function renderEcosystemFauna(
     ctx.rotate(f.angle);
     ctx.fillStyle = `hsla(${f.hue - 6}, 38%, 34%, ${subAlpha})`;
     ctx.beginPath();
-    ctx.ellipse(0.6 * s, 0, 1.5 * s, 3.6 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(0.6 * sMollusk, 0, 1.5 * sMollusk, 3.6 * sMollusk, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -141,17 +148,17 @@ export function renderEcosystemFauna(
     const isSoldier = a.role === 'soldier';
     ctx.fillStyle = 'rgba(24, 18, 12, 0.42)';
     ctx.beginPath();
-    ctx.arc(x, y, 2.1 * s, 0, Math.PI * 2);
+    ctx.arc(x, y, 2.1 * sArthropod, 0, Math.PI * 2);
     ctx.fill();
     // Creamy abdomen
     ctx.fillStyle = 'rgba(234, 222, 186, 0.92)';
     ctx.beginPath();
-    ctx.ellipse(x - a.dir * 0.9 * s, y, 1.4 * s, 0.95 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(x - a.dir * 0.9 * sArthropod, y, 1.4 * sArthropod, 0.95 * sArthropod, 0, 0, Math.PI * 2);
     ctx.fill();
     // Head (larger & amber for soldier!)
     ctx.fillStyle = isSoldier ? '#b6692d' : '#dbc696';
     ctx.beginPath();
-    ctx.arc(x + a.dir * 0.9 * s, y, (isSoldier ? 1.05 : 0.72) * s, 0, Math.PI * 2);
+    ctx.arc(x + a.dir * 0.9 * sArthropod, y, (isSoldier ? 1.05 : 0.72) * sArthropod, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -162,7 +169,7 @@ export function renderEcosystemFauna(
     if (m.kind !== 'mole') continue;
     const x = m.x * sx;
     const y = m.y * sy;
-    const digWiggle = Math.sin(m.phase * 1.4) * 1.2 * s;
+    const digWiggle = Math.sin(m.phase * 1.4) * 1.2 * sMammal;
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(m.dir, 1);
@@ -170,27 +177,27 @@ export function renderEcosystemFauna(
     // Dark tunnel cavity shadow
     ctx.fillStyle = 'rgba(12, 9, 8, 0.65)';
     ctx.beginPath();
-    ctx.ellipse(0, 0, 7.2 * s, 4.4 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 0, 7.2 * sMammal, 4.4 * sMammal, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Velvety charcoal body
     ctx.fillStyle = '#3b3532';
     ctx.beginPath();
-    ctx.ellipse(-0.4 * s, 0.2 * s, 5.2 * s, 3.1 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(-0.4 * sMammal, 0.2 * sMammal, 5.2 * sMammal, 3.1 * sMammal, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Broad pink paddle forepaws digging!
     ctx.fillStyle = '#cfa096';
     ctx.beginPath();
-    ctx.ellipse(3.4 * s, 2.2 * s + digWiggle * 0.4, 2.0 * s, 1.15 * s, 0.4, 0, Math.PI * 2);
+    ctx.ellipse(3.4 * sMammal, 2.2 * sMammal + digWiggle * 0.4, 2.0 * sMammal, 1.15 * sMammal, 0.4, 0, Math.PI * 2);
     ctx.fill();
 
     // Pointed pink snout
     ctx.fillStyle = '#dca298';
     ctx.beginPath();
-    ctx.moveTo(4.0 * s, -0.4 * s);
-    ctx.lineTo(6.6 * s, 0.4 * s);
-    ctx.lineTo(4.0 * s, 1.2 * s);
+    ctx.moveTo(4.0 * sMammal, -0.4 * sMammal);
+    ctx.lineTo(6.6 * sMammal, 0.4 * sMammal);
+    ctx.lineTo(4.0 * sMammal, 1.2 * sMammal);
     ctx.closePath();
     ctx.fill();
     ctx.restore();
@@ -201,8 +208,8 @@ export function renderEcosystemFauna(
   ctx.save();
   for (const sc of engine.wombatScats) {
     const x = sc.x * sx;
-    const y = sc.y * sy - 1.1 * s;
-    const sz = 1.9 * s;
+    const y = sc.y * sy - 1.1 * sMammal;
+    const sz = 1.9 * sMammal;
     ctx.fillStyle = '#4e3b28';
     ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz);
     ctx.strokeStyle = 'rgba(110, 88, 60, 0.55)';
@@ -216,7 +223,7 @@ export function renderEcosystemFauna(
   ctx.fillStyle = 'rgba(228, 224, 206, 0.8)';
   for (const sp of engine.springtails) {
     ctx.beginPath();
-    ctx.ellipse(sp.x * sx, sp.y * sy - 1, sp.size * 1.7, sp.size * 1.0, 0, 0, Math.PI * 2);
+    ctx.ellipse(sp.x * sx, sp.y * sy - 1, Math.max(0.9, sp.size * 1.7), Math.max(0.55, sp.size * 1.0), 0, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -250,21 +257,21 @@ export function renderEcosystemFauna(
   ctx.save();
   for (const sn of engine.snails) {
     const x = sn.x * sx;
-    const y = sn.y * sy - 1 * s;
+    const y = sn.y * sy - 1 * sMollusk;
     if (sn.retracted <= 0.2) {
       ctx.fillStyle = '#c8bd9e';
       ctx.beginPath();
-      ctx.ellipse(x + sn.dir * 2.2 * s, y, 3.1 * s, 1.05 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(x + sn.dir * 2.2 * sMollusk, y, 3.1 * sMollusk, 1.05 * sMollusk, 0, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.fillStyle = `hsl(${sn.shellHue}, 40%, 48%)`;
     ctx.beginPath();
-    ctx.arc(x, y - 1.6 * s, 2.8 * s, 0, Math.PI * 2);
+    ctx.arc(x, y - 1.6 * sMollusk, 2.8 * sMollusk, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = sn.shellBands ? 'rgba(54, 34, 18, 0.78)' : 'rgba(62, 42, 24, 0.52)';
     ctx.lineWidth = 0.75;
     ctx.beginPath();
-    ctx.arc(x, y - 1.6 * s, 1.55 * s, 0, Math.PI * 1.6);
+    ctx.arc(x, y - 1.6 * sMollusk, 1.55 * sMollusk, 0, Math.PI * 1.6);
     ctx.stroke();
   }
   ctx.restore();
@@ -275,7 +282,7 @@ export function renderEcosystemFauna(
     if (a.kind === 'termite') continue;
     const x = a.x * sx;
     const y = a.y * sy - 0.9 * s;
-    const sc = a.size * s;
+    const sc = a.size * s; // a.size already carries SCALE.arthropod from spawn
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(a.dir, 1);
@@ -435,70 +442,70 @@ export function renderEcosystemFauna(
 
     if (m.kind === 'wombat') {
       // Stocky stout grizzled-brown marsupial!
-      const bob = m.state === 'forage' ? Math.sin(m.phase * 0.9) * 0.5 * s : 0;
+      const bob = m.state === 'forage' ? Math.sin(m.phase * 0.9) * 0.5 * sMammal : 0;
       ctx.fillStyle = '#5c4b3c';
       ctx.beginPath();
-      ctx.ellipse(0, -3.5 * s + bob, 6.2 * s, 3.8 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, -3.5 * sMammal + bob, 6.2 * sMammal, 3.8 * sMammal, 0, 0, Math.PI * 2);
       ctx.fill();
       // Stout head + small rounded ear
       ctx.fillStyle = '#685646';
       ctx.beginPath();
-      ctx.ellipse(4.8 * s, -3.8 * s + bob, 3.1 * s, 2.6 * s, 0.1, 0, Math.PI * 2);
+      ctx.ellipse(4.8 * sMammal, -3.8 * sMammal + bob, 3.1 * sMammal, 2.6 * sMammal, 0.1, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(3.8 * s, -6.1 * s + bob, 1.15 * s, 0, Math.PI * 2);
+      ctx.arc(3.8 * sMammal, -6.1 * sMammal + bob, 1.15 * sMammal, 0, Math.PI * 2);
       ctx.fill();
       // Broad dark nose
       ctx.fillStyle = '#241e1a';
       ctx.beginPath();
-      ctx.arc(7.6 * s, -3.5 * s + bob, 0.95 * s, 0, Math.PI * 2);
+      ctx.arc(7.6 * sMammal, -3.5 * sMammal + bob, 0.95 * sMammal, 0, Math.PI * 2);
       ctx.fill();
       // Short sturdy legs
       ctx.fillStyle = '#47392e';
-      ctx.fillRect(-4.0 * s, -1.2 * s, 2.2 * s, 2.1 * s);
-      ctx.fillRect(2.0 * s, -1.2 * s, 2.2 * s, 2.1 * s);
+      ctx.fillRect(-4.0 * sMammal, -1.2 * sMammal, 2.2 * sMammal, 2.1 * sMammal);
+      ctx.fillRect(2.0 * sMammal, -1.2 * sMammal, 2.2 * sMammal, 2.1 * sMammal);
     } else if (m.kind === 'quoll') {
       // Sleek spotted marsupial apex predator
-      const stride = Math.sin(m.phase * 1.4) * 1.4 * s;
+      const stride = Math.sin(m.phase * 1.4) * 1.4 * sMammal;
       // Bushy spotted tail
       ctx.strokeStyle = '#6a4029';
-      ctx.lineWidth = 2.0 * s;
+      ctx.lineWidth = 2.0 * sMammal;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-5.0 * s, -3.0 * s);
-      ctx.quadraticCurveTo(-8.8 * s, -4.4 * s + stride * 0.4, -10.8 * s, -2.6 * s);
+      ctx.moveTo(-5.0 * sMammal, -3.0 * sMammal);
+      ctx.quadraticCurveTo(-8.8 * sMammal, -4.4 * sMammal + stride * 0.4, -10.8 * sMammal, -2.6 * sMammal);
       ctx.stroke();
 
       // Lithe body
       ctx.fillStyle = '#73442b';
       ctx.beginPath();
-      ctx.ellipse(0, -3.2 * s, 5.6 * s, 2.1 * s, -0.04, 0, Math.PI * 2);
+      ctx.ellipse(0, -3.2 * sMammal, 5.6 * sMammal, 2.1 * sMammal, -0.04, 0, Math.PI * 2);
       ctx.fill();
       // Signature white quoll spots!
       ctx.fillStyle = '#ece6d6';
       for (const [ox, oy] of [[-2.6, -3.6], [-0.8, -3.0], [1.0, -3.8], [2.4, -2.8]]) {
         ctx.beginPath();
-        ctx.arc(ox * s, oy * s, 0.65 * s, 0, Math.PI * 2);
+        ctx.arc(ox * sMammal, oy * sMammal, 0.65 * sMammal, 0, Math.PI * 2);
         ctx.fill();
       }
       // Pointed head & ears
       ctx.fillStyle = '#7d4a2e';
       ctx.beginPath();
-      ctx.ellipse(5.5 * s, -4.0 * s, 2.6 * s, 1.65 * s, 0.12, 0, Math.PI * 2);
+      ctx.ellipse(5.5 * sMammal, -4.0 * sMammal, 2.6 * sMammal, 1.65 * sMammal, 0.12, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.moveTo(4.0 * s, -5.2 * s);
-      ctx.lineTo(4.6 * s, -6.9 * s);
-      ctx.lineTo(5.6 * s, -5.2 * s);
+      ctx.moveTo(4.0 * sMammal, -5.2 * sMammal);
+      ctx.lineTo(4.6 * sMammal, -6.9 * sMammal);
+      ctx.lineTo(5.6 * sMammal, -5.2 * sMammal);
       ctx.fill();
       // Legs
       ctx.strokeStyle = '#4e2e1d';
-      ctx.lineWidth = 1.3 * s;
+      ctx.lineWidth = 1.3 * sMammal;
       ctx.beginPath();
-      ctx.moveTo(-3.2 * s, -1.8 * s);
-      ctx.lineTo(-3.2 * s - stride, 0.5 * s);
-      ctx.moveTo(3.2 * s, -1.8 * s);
-      ctx.lineTo(3.2 * s + stride, 0.5 * s);
+      ctx.moveTo(-3.2 * sMammal, -1.8 * sMammal);
+      ctx.lineTo(-3.2 * sMammal - stride, 0.5 * sMammal);
+      ctx.moveTo(3.2 * sMammal, -1.8 * sMammal);
+      ctx.lineTo(3.2 * sMammal + stride, 0.5 * sMammal);
       ctx.stroke();
     }
     ctx.restore();
@@ -512,35 +519,35 @@ export function renderEcosystemFauna(
     const y = fr.y * sy;
     if (fr.tongueTimer > 0) {
       ctx.strokeStyle = 'rgba(232, 128, 134, 0.92)';
-      ctx.lineWidth = 1.35 * s;
+      ctx.lineWidth = 1.35 * sBirdFrog;
       ctx.beginPath();
-      ctx.moveTo(x, y - 1.8 * s);
+      ctx.moveTo(x, y - 1.8 * sBirdFrog);
       ctx.lineTo(fr.tongueX * sx, fr.tongueY * sy);
       ctx.stroke();
     }
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(fr.dir, 1);
-    const breath = Math.sin(fr.phase) * 0.25 * s;
+    const breath = Math.sin(fr.phase) * 0.25 * sBirdFrog;
     ctx.fillStyle = '#4e7c3e';
     ctx.beginPath();
-    ctx.ellipse(0, -1.7 * s, 2.8 * s, (1.7 + breath * 0.4) * s, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(0, -1.7 * sBirdFrog, 2.8 * sBirdFrog, (1.7 + breath * 0.4) * sBirdFrog, -0.25, 0, Math.PI * 2);
     ctx.fill();
     // Folded hind leg
     ctx.strokeStyle = '#385d2b';
-    ctx.lineWidth = 1.2 * s;
+    ctx.lineWidth = 1.2 * sBirdFrog;
     ctx.beginPath();
-    ctx.moveTo(-2.0 * s, -1.1 * s);
-    ctx.lineTo(-3.2 * s, -0.2 * s);
+    ctx.moveTo(-2.0 * sBirdFrog, -1.1 * sBirdFrog);
+    ctx.lineTo(-3.2 * sBirdFrog, -0.2 * sBirdFrog);
     ctx.stroke();
     // Golden eye
     ctx.fillStyle = '#ebd470';
     ctx.beginPath();
-    ctx.arc(1.7 * s, -2.9 * s, 0.72 * s, 0, Math.PI * 2);
+    ctx.arc(1.7 * sBirdFrog, -2.9 * sBirdFrog, 0.72 * sBirdFrog, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#181e14';
     ctx.beginPath();
-    ctx.arc(1.85 * s, -2.9 * s, 0.35 * s, 0, Math.PI * 2);
+    ctx.arc(1.85 * sBirdFrog, -2.9 * sBirdFrog, 0.35 * sBirdFrog, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -560,54 +567,54 @@ export function renderEcosystemFauna(
     // Tail
     ctx.fillStyle = '#3c403e';
     ctx.beginPath();
-    ctx.moveTo(-2.6 * s, -2.6 * s);
-    ctx.lineTo(-6.2 * s, -4.1 * s);
-    ctx.lineTo(-5.6 * s, -2.0 * s);
+    ctx.moveTo(-2.6 * sBirdFrog, -2.6 * sBirdFrog);
+    ctx.lineTo(-6.2 * sBirdFrog, -4.1 * sBirdFrog);
+    ctx.lineTo(-5.6 * sBirdFrog, -2.0 * sBirdFrog);
     ctx.closePath();
     ctx.fill();
 
     // Plump slate-grey back + warm terracotta robin breast!
     ctx.fillStyle = '#484d4a';
     ctx.beginPath();
-    ctx.ellipse(0, -2.8 * s, 3.6 * s, 2.3 * s, -0.1, 0, Math.PI * 2);
+    ctx.ellipse(0, -2.8 * sBirdFrog, 3.6 * sBirdFrog, 2.3 * sBirdFrog, -0.1, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = `hsl(${r.hue}, 74%, 54%)`;
     ctx.beginPath();
-    ctx.ellipse(1.5 * s, -2.3 * s, 2.0 * s, 1.85 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(1.5 * sBirdFrog, -2.3 * sBirdFrog, 2.0 * sBirdFrog, 1.85 * sBirdFrog, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Head & beak
     ctx.fillStyle = '#3e4340';
     ctx.beginPath();
-    ctx.arc(2.5 * s, -4.4 * s, 1.75 * s, 0, Math.PI * 2);
+    ctx.arc(2.5 * sBirdFrog, -4.4 * sBirdFrog, 1.75 * sBirdFrog, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#e0b85c';
     ctx.beginPath();
-    ctx.moveTo(4.0 * s, -4.6 * s);
-    ctx.lineTo(5.8 * s, -4.1 * s);
-    ctx.lineTo(4.0 * s, -3.7 * s);
+    ctx.moveTo(4.0 * sBirdFrog, -4.6 * sBirdFrog);
+    ctx.lineTo(5.8 * sBirdFrog, -4.1 * sBirdFrog);
+    ctx.lineTo(4.0 * sBirdFrog, -3.7 * sBirdFrog);
     ctx.closePath();
     ctx.fill();
 
     // Flapping wing when flying
     if (r.state === 'fly') {
-      const flap = Math.sin(r.wingPhase) * 4.5 * s;
+      const flap = Math.sin(r.wingPhase) * 4.5 * sBirdFrog;
       ctx.strokeStyle = '#3a3e3c';
-      ctx.lineWidth = 1.9 * s;
+      ctx.lineWidth = 1.9 * sBirdFrog;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(0, -3.4 * s);
-      ctx.quadraticCurveTo(-1.2 * s, -6.5 * s + flap, -3.5 * s, -4.8 * s + flap);
+      ctx.moveTo(0, -3.4 * sBirdFrog);
+      ctx.quadraticCurveTo(-1.2 * sBirdFrog, -6.5 * sBirdFrog + flap, -3.5 * sBirdFrog, -4.8 * sBirdFrog + flap);
       ctx.stroke();
     } else {
       // Slender legs
       ctx.strokeStyle = '#332b24';
       ctx.lineWidth = 0.85;
       ctx.beginPath();
-      ctx.moveTo(-0.4 * s, -0.8 * s);
-      ctx.lineTo(-0.4 * s, 0.5 * s);
-      ctx.moveTo(1.1 * s, -0.8 * s);
-      ctx.lineTo(1.1 * s, 0.5 * s);
+      ctx.moveTo(-0.4 * sBirdFrog, -0.8 * sBirdFrog);
+      ctx.lineTo(-0.4 * sBirdFrog, 0.5 * sBirdFrog);
+      ctx.moveTo(1.1 * sBirdFrog, -0.8 * sBirdFrog);
+      ctx.lineTo(1.1 * sBirdFrog, 0.5 * sBirdFrog);
       ctx.stroke();
     }
     ctx.restore();
@@ -622,27 +629,27 @@ export function renderEcosystemFauna(
     ctx.translate(b.x * sx, b.y * sy);
     if (b.vx < -0.5) ctx.scale(-1, 1);
     if (b.kind === 'butterfly') {
-      const wingH = 2.2 + Math.abs(flap) * 4.8;
+      const wingH = (2.2 + Math.abs(flap) * 4.8) * SCALE.microfauna;
       ctx.fillStyle = `hsla(${b.hue}, 72%, 68%, 0.9)`;
       ctx.beginPath();
-      ctx.ellipse(-1, -wingH * 0.45, 4.6, wingH * 0.62, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(-1, -wingH * 0.45, 4.6 * SCALE.microfauna, wingH * 0.62, -0.35, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#241e1a';
       ctx.beginPath();
-      ctx.ellipse(0, 0, 2.8, 0.85, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 2.8 * SCALE.microfauna, 0.85 * SCALE.microfauna, 0, 0, Math.PI * 2);
       ctx.fill();
     } else {
       ctx.fillStyle = 'rgba(232, 240, 245, 0.62)';
       ctx.beginPath();
-      ctx.ellipse(-0.5, -2.2 + flap * 1.2, 2.4, 1.1, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(-0.5, (-2.2 + flap * 1.2) * SCALE.microfauna, 2.4 * SCALE.microfauna, 1.1 * SCALE.microfauna, -0.3, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#d9b148';
       ctx.beginPath();
-      ctx.ellipse(0, 0, 2.4, 1.4, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 2.4 * SCALE.microfauna, 1.4 * SCALE.microfauna, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#221c14';
-      ctx.fillRect(-1.0, -1.3, 0.75, 2.6);
-      ctx.fillRect(0.4, -1.2, 0.75, 2.4);
+      ctx.fillRect(-1.0 * SCALE.microfauna, -1.3 * SCALE.microfauna, 0.75, 2.6 * SCALE.microfauna);
+      ctx.fillRect(0.4 * SCALE.microfauna, -1.2 * SCALE.microfauna, 0.75, 2.4 * SCALE.microfauna);
     }
     ctx.restore();
   }

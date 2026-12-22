@@ -102,7 +102,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
         w.stage = 'Adult';
         w.mateId = null;
-        w.reproTimer = 28 + Math.random() * 18;
+        w.reproTimer = 28 + engine.rng.fauna.next() * 18;
         w.energy = Math.max(0.45, w.energy - 0.28);
       }
     }
@@ -116,11 +116,11 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         : w.species === 'red_wiggler'
           ? 5.5
           : 3.0;
-    if (Math.random() < 0.08 * dt) w.targetSurface = !w.targetSurface;
+    if (engine.rng.fauna.next() < 0.08 * dt) w.targetSurface = !w.targetSurface;
     const desiredY = Math.min(H - 12, sy + prefDepth);
     const dyBias = clamp((desiredY - head.y) * 0.22, -1, 1);
 
-    w.angle += (Math.random() - 0.5) * dt * 2.3 + Math.sin(w.phase) * dt * 1.1;
+    w.angle += (engine.rng.fauna.next() - 0.5) * dt * 2.3 + Math.sin(w.phase) * dt * 1.1;
     w.angle = lerp(w.angle, Math.atan2(dyBias + Math.sin(w.angle) * 0.45, Math.cos(w.angle)), dt * 1.7);
 
     let nx = head.x + Math.cos(w.angle) * w.speed * wormMul * matingSpeedMul * dt;
@@ -163,7 +163,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (c.incubation >= c.duration) {
       const hatchCount = c.species === 'pot_worm' ? 3 : 2;
       for (let h = 0; h < hatchCount; h++) {
-        engine.spawnWormSpecies(c.x + (Math.random() - 0.5) * 2.5, c.y + (Math.random() - 0.5) * 1.5, c.species, 'Juvenile');
+        engine.spawnWormSpecies(c.x + (engine.rng.fauna.next() - 0.5) * 2.5, c.y + (engine.rng.fauna.next() - 0.5) * 1.5, c.species, 'Juvenile');
       }
       engine.wormCocoons.splice(i, 1);
     }
@@ -237,13 +237,13 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           f.energy = Math.min(1.5, f.energy + 0.45);
         }
         // Rare fission reproduction when well-fed
-        if (f.energy > 1.32 && engine.flatworms.length < 4 && Math.random() < 0.35) {
+        if (f.energy > 1.32 && engine.flatworms.length < 4 && engine.rng.fauna.next() < 0.35) {
           f.energy *= 0.6;
           engine.spawnFlatworm(head.x + 2, head.y + 1);
         }
       }
     } else {
-      f.angle += (Math.random() - 0.5) * dt * 2.2;
+      f.angle += (engine.rng.fauna.next() - 0.5) * dt * 2.2;
     }
 
     const spd = f.speed * (foundWormIdx !== -1 ? 1.35 : 0.9);
@@ -284,16 +284,16 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (sl.x < 5 || sl.x > W - 6 || engine.surfaceWater[gx] > 0.6) {
       sl.dir *= -1;
       sl.x = clamp(sl.x + sl.dir * 1.5, 4, W - 5);
-    } else if (Math.random() < 0.08 * dt) {
+    } else if (engine.rng.fauna.next() < 0.08 * dt) {
       sl.dir *= -1;
     }
     sl.y = engine.surfaceY[clamp(Math.floor(sl.x), 0, W - 1)];
     const ci = engine.idx(gx, clamp(Math.floor(sl.y), 0, H - 1));
     if (engine.material[ci] !== Material.Air && engine.moisture[ci] > 0.25) {
       sl.energy = Math.min(1.2, sl.energy + dt * 0.02);
-      if (sl.energy > 1.15 && engine.slugs.length < 14 && Math.random() < 0.02 * dt) {
+      if (sl.energy > 1.15 && engine.slugs.length < 14 && engine.rng.fauna.next() < 0.02 * dt) {
         sl.energy = 0.65;
-        engine.spawnSlug(sl.x + (Math.random() - 0.5) * 4);
+        engine.spawnSlug(sl.x + (engine.rng.fauna.next() - 0.5) * 4);
       }
     }
   }
@@ -342,7 +342,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     if (a.kind === 'termite' && a.underground) {
       const gx = clamp(Math.floor(a.x), 2, W - 3);
       const sy = engine.surfaceY[gx];
-      if (Math.random() < 0.28 * dt) {
+      if (engine.rng.fauna.next() < 0.28 * dt) {
         a.dir *= -1;
       }
       a.x = clamp(a.x + a.dir * a.speed * dt, 6, W - 7);
@@ -356,9 +356,9 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         a.energy = Math.min(1.2, a.energy + dt * 0.015);
       }
       // Occasional colony growth
-      if (a.role === 'worker' && a.energy > 1.05 && engine.arthropods.filter((x) => x.kind === 'termite').length < 28 && Math.random() < 0.01 * dt) {
+      if (a.role === 'worker' && a.energy > 1.05 && engine.arthropods.filter((x) => x.kind === 'termite').length < 28 && engine.rng.fauna.next() < 0.01 * dt) {
         a.energy = 0.65;
-        engine.spawnArthropod(a.x + (Math.random() - 0.5) * 4, a.y + (Math.random() - 0.5) * 2, 'termite');
+        engine.spawnArthropod(a.x + (engine.rng.fauna.next() - 0.5) * 4, a.y + (engine.rng.fauna.next() - 0.5) * 2, 'termite');
       }
       continue;
     }
@@ -479,12 +479,12 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
             if (preyIdx < i) i--;
             a.energy = Math.min(1.4, a.energy + 0.42);
           }
-          a.huntCooldown = 7 + Math.random() * 6;
+          a.huntCooldown = 7 + engine.rng.fauna.next() * 6;
         }
       }
     } else {
       // Detritivores eat leaf litter humus
-      if (Math.random() < 0.22 * dt) targetDir = -a.dir;
+      if (engine.rng.fauna.next() < 0.22 * dt) targetDir = -a.dir;
       const gx = clamp(Math.floor(a.x), 0, W - 1);
       const ci = engine.idx(gx, clamp(Math.floor(engine.surfaceY[gx]), 0, H - 1));
       if (engine.material[ci] === Material.Litter || engine.organic[ci] > 0.25) {
@@ -559,7 +559,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
           }
         }
       } else {
-        m.angle += (Math.random() - 0.5) * dt * 1.6;
+        m.angle += (engine.rng.fauna.next() - 0.5) * dt * 1.6;
         const depthBias = clamp((sy + 14 - m.y) * 0.14, -1, 1);
         m.angle = lerp(m.angle, Math.atan2(depthBias + Math.sin(m.angle) * 0.4, Math.cos(m.angle)), dt * 1.2);
       }
@@ -613,18 +613,18 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         m.y = lerp(m.y, m.burrowY, dt * 1.8);
         if (Math.hypot(m.burrowX - m.x, m.burrowY - m.y) < 3.5 || m.stateTimer <= 0) {
           m.state = 'rest';
-          m.stateTimer = 5 + Math.random() * 5;
+          m.stateTimer = 5 + engine.rng.fauna.next() * 5;
         }
       } else if (m.state === 'rest') {
         m.x = lerp(m.x, m.burrowX, dt * 1.5);
         m.y = lerp(m.y, m.burrowY, dt * 1.5);
         if (m.stateTimer <= 0) {
           m.state = 'forage';
-          m.stateTimer = 14 + Math.random() * 10;
+          m.stateTimer = 14 + engine.rng.fauna.next() * 10;
         }
       } else {
         // Surface grazing on grass/moss
-        if (Math.random() < 0.14 * dt) m.dir *= -1;
+        if (engine.rng.fauna.next() < 0.14 * dt) m.dir *= -1;
         const nx = clamp(m.x + m.dir * m.speed * dt, 8, W - 9);
         const ngx = Math.floor(nx);
         if (engine.surfaceWater[ngx] > 0.6) {
@@ -636,7 +636,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         m.energy = Math.min(1.3, m.energy + dt * 0.012);
 
         if (m.scatTimer <= 0 && engine.wombatScats.length < 24) {
-          m.scatTimer = 18 + Math.random() * 14;
+          m.scatTimer = 18 + engine.rng.fauna.next() * 14;
           const sy = engine.surfaceY[clamp(Math.floor(m.x), 0, W - 1)];
           engine.wombatScats.push({
             id: engine.nextFaunaId++,
@@ -652,7 +652,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
 
         if (m.stateTimer <= 0) {
           m.state = 'rest';
-          m.stateTimer = 6 + Math.random() * 6;
+          m.stateTimer = 6 + engine.rng.fauna.next() * 6;
         }
       }
 
@@ -744,7 +744,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
         }
       } else {
         m.state = 'forage';
-        if (Math.random() < 0.12 * dt) m.dir *= -1;
+        if (engine.rng.fauna.next() < 0.12 * dt) m.dir *= -1;
       }
 
       const nx = clamp(m.x + m.dir * m.speed * spdMul * dt, 6, W - 7);
@@ -787,7 +787,7 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     fr.inWater = sw > 1.0;
 
     // Tongue-snap hunting nearby springtails, striders, slugs, roaches, termites, pollinators!
-    if (fr.tongueTimer <= 0 && Math.random() < 1.2 * dt) {
+    if (fr.tongueTimer <= 0 && engine.rng.fauna.next() < 1.2 * dt) {
       let hit = false;
       for (let si = 0; si < engine.springtails.length && !hit; si++) {
         const s = engine.springtails[si];
@@ -822,10 +822,10 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     }
 
     if (fr.hopTimer <= 0) {
-      fr.hopTimer = 2.5 + Math.random() * 4.5;
-      fr.dir = Math.random() < 0.5 ? -1 : 1;
-      fr.vx = fr.dir * (9 + Math.random() * 6);
-      fr.vy = -(9 + Math.random() * 5);
+      fr.hopTimer = 2.5 + engine.rng.fauna.next() * 4.5;
+      fr.dir = engine.rng.fauna.next() < 0.5 ? -1 : 1;
+      fr.vx = fr.dir * (9 + engine.rng.fauna.next() * 6) * 0.85;
+      fr.vy = -(9 + engine.rng.fauna.next() * 5) * 0.85;
     }
 
     fr.vy += 28 * dt;
@@ -851,12 +851,12 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
       const d = Math.hypot(dx, dy) || 1;
       if (d < 4) {
         r.state = 'hop';
-        r.stateTimer = 5 + Math.random() * 6;
+        r.stateTimer = 5 + engine.rng.fauna.next() * 6;
         r.y = engine.surfaceY[clamp(Math.floor(r.x), 0, W - 1)];
         r.vx = 0;
         r.vy = 0;
       } else {
-        const spd = 28;
+        const spd = 24; // smaller bird, slightly slower flight
         r.vx = lerp(r.vx, (dx / d) * spd, dt * 3.0);
         r.vy = lerp(r.vy, (dy / d) * spd, dt * 3.0);
         r.dir = r.vx >= 0 ? 1 : -1;
@@ -866,23 +866,23 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
     } else if (r.state === 'peck') {
       if (r.stateTimer <= 0) {
         r.state = 'hop';
-        r.stateTimer = 3 + Math.random() * 4;
+        r.stateTimer = 3 + engine.rng.fauna.next() * 4;
       }
     } else {
       // Hop along ground hunting mollusks, bugs, shallow worms
-      if (Math.random() < 0.7 * dt) r.dir = Math.random() < 0.5 ? -1 : 1;
+      if (engine.rng.fauna.next() < 0.7 * dt) r.dir = engine.rng.fauna.next() < 0.5 ? -1 : 1;
       const nx = clamp(r.x + r.dir * 6.5 * dt, 8, W - 9);
       if (engine.surfaceWater[Math.floor(nx)] > 0.8) {
         r.state = 'fly';
-        r.targetX = 24 + Math.random() * (W - 48);
-        r.targetY = 38 + Math.random() * 42;
+        r.targetX = 24 + engine.rng.fauna.next() * (W - 48);
+        r.targetY = 38 + engine.rng.fauna.next() * 42;
       } else {
         r.x = nx;
       }
       r.y = engine.surfaceY[clamp(Math.floor(r.x), 0, W - 1)];
 
       // Peck for nearby prey
-      if (Math.random() < 0.8 * dt) {
+      if (engine.rng.fauna.next() < 0.8 * dt) {
         for (let ai = 0; ai < engine.arthropods.length; ai++) {
           const ar = engine.arthropods[ai];
           if (ar.underground || Math.hypot(ar.x - r.x, ar.y - r.y) > 7) continue;
@@ -917,8 +917,8 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
 
       if (r.stateTimer <= 0) {
         r.state = 'fly';
-        r.targetX = 18 + Math.random() * (W - 36);
-        r.targetY = engine.surfaceY[clamp(Math.floor(r.targetX), 0, W - 1)] - (Math.random() < 0.4 ? 0 : 28 + Math.random() * 24);
+        r.targetX = 18 + engine.rng.fauna.next() * (W - 36);
+        r.targetY = engine.surfaceY[clamp(Math.floor(r.targetX), 0, W - 1)] - (engine.rng.fauna.next() < 0.4 ? 0 : 28 + engine.rng.fauna.next() * 24);
       }
     }
   }
@@ -926,23 +926,23 @@ export function stepEcosystemFauna(engine: TerrariumEngine, dt: number): void {
   // -------- 9. GENTLE ECOLOGICAL REPLENISHMENT --------
   // Keeps dynamic trophic cycles lively after predation events (disabled in Empty World)
   if (engine.preset !== 'empty') {
-    if (engine.worms.length < 4 && Math.random() < 0.08 * dt) {
-      const x = 20 + Math.random() * (W - 40);
+    if (engine.worms.length < 4 && engine.rng.fauna.next() < 0.08 * dt) {
+      const x = 20 + engine.rng.fauna.next() * (W - 40);
       engine.spawnWormSpecies(x, engine.surfaceY[Math.floor(x)] + 7, 'red_wiggler', 'Adult');
     }
-    if (engine.springtails.length < 10 && Math.random() < 0.25 * dt) {
-      engine.spawnSpringtail(20 + Math.random() * (W - 40));
+    if (engine.springtails.length < 10 && engine.rng.fauna.next() < 0.25 * dt) {
+      engine.spawnSpringtail(20 + engine.rng.fauna.next() * (W - 40));
     }
-    if (engine.slugs.length < 2 && Math.random() < 0.04 * dt) {
-      engine.spawnSlug(24 + Math.random() * (W - 48));
+    if (engine.slugs.length < 2 && engine.rng.fauna.next() < 0.04 * dt) {
+      engine.spawnSlug(24 + engine.rng.fauna.next() * (W - 48));
     }
-    if (engine.arthropods.length < 10 && Math.random() < 0.1 * dt) {
-      const pick = ['cockroach', 'woodlouse', 'millipede', 'termite'][Math.floor(Math.random() * 4)] as
+    if (engine.arthropods.length < 10 && engine.rng.fauna.next() < 0.1 * dt) {
+      const pick = ['cockroach', 'woodlouse', 'millipede', 'termite'][Math.floor(engine.rng.fauna.next() * 4)] as
         | 'cockroach'
         | 'woodlouse'
         | 'millipede'
         | 'termite';
-      const x = 22 + Math.random() * (W - 44);
+      const x = 22 + engine.rng.fauna.next() * (W - 44);
       engine.spawnArthropod(x, engine.surfaceY[Math.floor(x)] + (pick === 'termite' ? 8 : 0), pick);
     }
   }

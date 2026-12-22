@@ -2,6 +2,7 @@ import { Maximize2, Minus, Plus, RotateCcw, SlidersHorizontal } from 'lucide-rea
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
 import { TerrariumEngine } from './simulation/engine';
+import { DEFAULT_SEED, normaliseSeed } from './simulation/rng';
 import { CameraState, TerrariumRenderer } from './simulation/renderer';
 import {
   BrushTool,
@@ -134,6 +135,58 @@ function readStartEmptyPref(): boolean {
   }
 }
 
+const SAVE_KEY = 'rhizosphere:save:v1';
+const PRESET_IDS: PresetId[] = ['basin', 'terrace', 'barren', 'oldgrowth', 'empty'];
+
+interface UrlWorldState {
+  seed: string;
+  preset: PresetId | null;
+  params: Partial<SimParams>;
+}
+
+function clampParam(key: keyof SimParams, value: number): number {
+  if (key === 'timeScale') return Math.min(8, Math.max(0, value));
+  if (key === 'wind') return Math.min(100, Math.max(-100, value));
+  if (key === 'targetPh') return Math.min(85, Math.max(40, value));
+  return Math.min(100, Math.max(0, value));
+}
+
+/** Read ?seed=&preset=&p= (base64url JSON of non-default params) from the URL. */
+function readUrlWorldState(): UrlWorldState {
+  const fallback: UrlWorldState = { seed: DEFAULT_SEED, preset: null, params: {} };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const query = new URLSearchParams(window.location.search);
+    const seed = normaliseSeed(query.get('seed'));
+    const presetRaw = query.get('preset');
+    const preset = PRESET_IDS.includes(presetRaw as PresetId) ? (presetRaw as PresetId) : null;
+    const params: Partial<SimParams> = {};
+    const encoded = query.get('p');
+    if (encoded) {
+      const json = atob(encoded.replace(/-/g, '+').replace(/_/g, '/'));
+      const parsed = JSON.parse(json) as Record<string, unknown>;
+      for (const key of Object.keys(DEFAULT_PARAMS) as Array<keyof SimParams>) {
+        const value = parsed[key];
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          params[key] = clampParam(key, value);
+        }
+      }
+    }
+    return { seed, preset, params };
+  } catch {
+    return fallback;
+  }
+}
+
+function encodeParamsForUrl(params: SimParams): string | null {
+  const diff: Partial<SimParams> = {};
+  for (const key of Object.keys(DEFAULT_PARAMS) as Array<keyof SimParams>) {
+    if (params[key] !== DEFAULT_PARAMS[key]) diff[key] = params[key];
+  }
+  if (Object.keys(diff).length === 0) return null;
+  return btoa(JSON.stringify(diff)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 export default function App() {
   const engineRef = useRef<TerrariumEngine | null>(null);
   const rendererRef = useRef<TerrariumRenderer | null>(null);
@@ -141,10 +194,18 @@ export default function App() {
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const [startEmpty, setStartEmpty] = useState<boolean>(() => readStartEmptyPref());
-  const [preset, setPreset] = useState<PresetId>(() => (readStartEmptyPref() ? 'empty' : 'basin'));
+  const [seed, setSeed] = useState<string>(() => readUrlWorldState().seed);
+  const [worldStatus, setWorldStatus] = useState<string>('');
+  const [perfMs, setPerfMs] = useState<number>(0);
+  const [preset, setPreset] = useState<PresetId>(() => {
+    const url = readUrlWorldState();
+    return url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin');
+  });
   const [params, setParams] = useState<SimParams>(() => {
-    const empty = readStartEmptyPref();
-    return empty ? { ...DEFAULT_PARAMS, rainfall: 0, sedimentFlux: 0 } : { ...DEFAULT_PARAMS };
+    const url = readUrlWorldState();
+    const empty = (url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin')) === 'empty';
+    const base = empty && !url.preset ? { ...DEFAULT_PARAMS, rainfall: 0, sedimentFlux: 0 } : { ...DEFAULT_PARAMS };
+    return { ...base, ...url.params };
   });
   const [layer, setLayer] = useState<ViewLayer>('natural');
   const [tool, setTool] = useState<BrushTool>('inspect');
@@ -231,12 +292,14 @@ export default function App() {
 
   // Initialize engine, renderer, resize observer, and RAF loop
   useEffect(() => {
-    const initialPreset: PresetId = readStartEmptyPref() ? 'empty' : 'basin';
-    const engine = new TerrariumEngine(initialPreset);
-    if (initialPreset === 'empty') {
+    const url = readUrlWorldState();
+    const initialPreset: PresetId = url.preset ?? (readStartEmptyPref() ? 'empty' : 'basin');
+    const engine = new TerrariumEngine(initialPreset, url.seed);
+    if (initialPreset === 'empty' && !url.preset) {
       engine.params.rainfall = 0;
       engine.params.sedimentFlux = 0;
     }
+    Object.assign(engine.params, url.params);
     const renderer = new TerrariumRenderer();
     engineRef.current = engine;
     rendererRef.current = renderer;
@@ -315,6 +378,7 @@ export default function App() {
       if (metricsAccum >= 0.35) {
         metricsAccum = 0;
         setMetrics(engine.computeMetrics());
+        setPerfMs(engine.getPerformanceStats().stepMs);
         if (hoverGridRef.current && toolRef.current === 'inspect' && !isPanningRef.current) {
           setProbe(engine.probeAt(hoverGridRef.current.x, hoverGridRef.current.y));
         }
@@ -377,11 +441,11 @@ export default function App() {
           sedimentFlux: DEFAULT_PARAMS.sedimentFlux,
         }));
       }
-      engine.loadPreset(id);
+      engine.loadPreset(id, seed);
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
-  }, [applyClampedCamera]);
+  }, [applyClampedCamera, seed]);
 
   const handleToggleStartEmpty = useCallback(() => {
     setStartEmpty((prev) => {
@@ -398,11 +462,11 @@ export default function App() {
   const handleReset = useCallback(() => {
     const engine = engineRef.current;
     if (engine) {
-      engine.loadPreset(preset);
+      engine.loadPreset(preset, seed);
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
-  }, [preset, applyClampedCamera]);
+  }, [preset, seed, applyClampedCamera]);
 
   const handleStepOnce = useCallback(() => {
     const engine = engineRef.current;
@@ -411,6 +475,112 @@ export default function App() {
       setMetrics(engine.computeMetrics());
     }
   }, []);
+
+  const syncFromEngine = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setSeed(engine.seed);
+    setPreset(engine.preset);
+    setParams({ ...engine.params });
+    setMetrics(engine.computeMetrics());
+  }, []);
+
+  const handleApplySeed = useCallback(
+    (rawSeed: string) => {
+      const nextSeed = normaliseSeed(rawSeed);
+      setSeed(nextSeed);
+      const engine = engineRef.current;
+      if (engine) {
+        engine.loadPreset(preset, nextSeed);
+        Object.assign(engine.params, params);
+        setMetrics(engine.computeMetrics());
+      }
+      setWorldStatus(`World regenerated from seed “${nextSeed}”.`);
+      applyClampedCamera({ ...DEFAULT_CAMERA });
+    },
+    [preset, params, applyClampedCamera],
+  );
+
+  const handleRandomSeed = useCallback(() => {
+    const words = ['fern', 'basalt', 'mycelium', 'watershed', 'humus', 'spore', 'alluvium', 'canopy'];
+    const bytes = new Uint32Array(1);
+    crypto.getRandomValues(bytes);
+    handleApplySeed(`${words[bytes[0] % words.length]}-${(bytes[0] % 100000).toString().padStart(5, '0')}`);
+  }, [handleApplySeed]);
+
+  const handleCopyShareLink = useCallback(async () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('seed', seed);
+    url.searchParams.set('preset', preset);
+    const encoded = encodeParamsForUrl(params);
+    if (encoded) url.searchParams.set('p', encoded);
+    else url.searchParams.delete('p');
+    window.history.replaceState(null, '', url.toString());
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      setWorldStatus('Share link copied — it encodes seed, preset and parameters.');
+    } catch {
+      setWorldStatus('Share link is in the address bar — copy it to share this world.');
+    }
+  }, [seed, preset, params]);
+
+  const handleSaveWorld = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    try {
+      window.localStorage.setItem(SAVE_KEY, JSON.stringify(engine.serializeSnapshot()));
+      setWorldStatus(`Saved world (seed “${engine.seed}”, day ${engine.computeMetrics().elapsedDays}).`);
+    } catch {
+      setWorldStatus('Save failed — browser storage is full or unavailable. Try Export instead.');
+    }
+  }, []);
+
+  const handleLoadWorld = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    try {
+      const saved = window.localStorage.getItem(SAVE_KEY);
+      if (!saved) {
+        setWorldStatus('No saved world found in this browser yet.');
+        return;
+      }
+      engine.restoreSnapshot(saved);
+      syncFromEngine();
+      setWorldStatus(`Loaded saved world (seed “${engine.seed}”).`);
+      applyClampedCamera({ ...DEFAULT_CAMERA });
+    } catch (error) {
+      setWorldStatus(error instanceof Error ? `Load failed: ${error.message}` : 'Load failed: corrupt save.');
+    }
+  }, [syncFromEngine, applyClampedCamera]);
+
+  const handleExportWorld = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const blob = new Blob([JSON.stringify(engine.serializeSnapshot())], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `rhizosphere-${engine.seed}-${engine.preset}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setWorldStatus('World exported as a JSON snapshot file.');
+  }, []);
+
+  const handleImportWorld = useCallback(
+    async (file: File) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      try {
+        engine.restoreSnapshot(await file.text());
+        syncFromEngine();
+        setWorldStatus(`Imported world (seed “${engine.seed}”, preset ${engine.preset}).`);
+        applyClampedCamera({ ...DEFAULT_CAMERA });
+      } catch (error) {
+        setWorldStatus(error instanceof Error ? `Import failed: ${error.message}` : 'Import failed: corrupt file.');
+      }
+    },
+    [syncFromEngine, applyClampedCamera],
+  );
 
   const pointerToGrid = useCallback((clientX: number, clientY: number) => {
     const stage = stageRef.current;
@@ -756,6 +926,16 @@ export default function App() {
         onToggleLabels={() => setShowLabels((v) => !v)}
         startEmpty={startEmpty}
         onToggleStartEmpty={handleToggleStartEmpty}
+        seed={seed}
+        onApplySeed={handleApplySeed}
+        onRandomSeed={handleRandomSeed}
+        onCopyShareLink={handleCopyShareLink}
+        onSaveWorld={handleSaveWorld}
+        onLoadWorld={handleLoadWorld}
+        onExportWorld={handleExportWorld}
+        onImportWorld={handleImportWorld}
+        worldStatus={worldStatus}
+        perfMs={perfMs}
         metrics={metrics}
       />
 

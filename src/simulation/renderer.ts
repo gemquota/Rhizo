@@ -1,4 +1,5 @@
 import { TerrariumEngine, hash2D } from './engine';
+import { SCALE } from './scale';
 import { renderEcosystemFauna } from './faunaRenderer';
 import {
   BrushTool,
@@ -641,7 +642,7 @@ export class TerrariumRenderer {
       if (h.isTip) {
         ctx.fillStyle = spotlight ? 'rgba(255, 240, 196, 0.85)' : 'rgba(242, 232, 204, 0.5)';
         ctx.beginPath();
-        ctx.arc(h.x * sx, h.y * sy, spotlight ? 1.65 : 1.0, 0, Math.PI * 2);
+        ctx.arc(h.x * sx, h.y * sy, spotlight ? 1.4 : 0.85, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -654,7 +655,7 @@ export class TerrariumRenderer {
       const py = lerp(a.y, b.y, pulse.t) * sy;
       ctx.fillStyle = pulse.kind === 'nutrient' ? 'rgba(132, 232, 174, 0.88)' : 'rgba(255, 224, 146, 0.88)';
       ctx.beginPath();
-      ctx.arc(px, py, spotlight ? 2.4 : 1.6, 0, Math.PI * 2);
+      ctx.arc(px, py, spotlight ? 2.0 : 1.35, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -1265,21 +1266,21 @@ export class TerrariumRenderer {
         ctx.lineWidth = 1.1;
         ctx.beginPath();
         ctx.moveTo(x, y);
-        ctx.quadraticCurveTo(x - dir * 3, y + wiggle, x - dir * 6, y - wiggle * 0.5);
+        ctx.quadraticCurveTo(x - dir * 3 * SCALE.microfauna, y + wiggle, x - dir * 6 * SCALE.microfauna, y - wiggle * 0.5);
         ctx.stroke();
         ctx.fillStyle = '#242e28';
         ctx.beginPath();
-        ctx.ellipse(x, y, 2.4, 1.4, 0, 0, Math.PI * 2);
+        ctx.ellipse(x, y, Math.max(1.4, 2.4 * SCALE.microfauna), Math.max(0.9, 1.4 * SCALE.microfauna), 0, 0, Math.PI * 2);
         ctx.fill();
       } else {
         // Water strider skating lightly on pond meniscus
         ctx.strokeStyle = 'rgba(30, 38, 36, 0.85)';
         ctx.lineWidth = 0.85;
         ctx.beginPath();
-        ctx.moveTo(x - 4.5, y + 1.5);
-        ctx.lineTo(x + 4.5, y + 1.5);
-        ctx.moveTo(x - 3, y - 0.5);
-        ctx.lineTo(x + 3, y + 2);
+        ctx.moveTo(x - 4.5 * SCALE.microfauna, y + 1.5);
+        ctx.lineTo(x + 4.5 * SCALE.microfauna, y + 1.5);
+        ctx.moveTo(x - 3 * SCALE.microfauna, y - 0.5);
+        ctx.lineTo(x + 3 * SCALE.microfauna, y + 2);
         ctx.stroke();
       }
     }
@@ -1297,10 +1298,10 @@ export class TerrariumRenderer {
       const x = r.x * sx;
       const y = r.y * sy;
       ctx.beginPath();
-      ctx.moveTo(x - r.vx * 0.14, y - Math.max(r.size * 9, r.vy * 0.2));
+      ctx.moveTo(x - r.vx * 0.14, y - Math.max(r.size * 9, r.vy * 0.2 * SCALE.rain));
       ctx.lineTo(x, y);
       ctx.strokeStyle = `rgba(186, 224, 238, ${r.alpha})`;
-      ctx.lineWidth = r.size * 0.8;
+      ctx.lineWidth = Math.max(0.55, r.size * 0.8);
       ctx.stroke();
     }
     ctx.restore();
@@ -1335,7 +1336,7 @@ export class TerrariumRenderer {
       const fade = Math.min(1, s.life * 2) * (1 - Math.pow(s.life / s.maxLife, 2));
       ctx.fillStyle = s.kind === 'fungal' ? `rgba(244, 232, 186, ${fade * 0.85})` : `rgba(218, 232, 168, ${fade * 0.9})`;
       ctx.beginPath();
-      ctx.arc(s.x * sx, s.y * sy, s.kind === 'fungal' ? 1.5 : 2.0, 0, Math.PI * 2);
+      ctx.arc(s.x * sx, s.y * sy, Math.max(0.9, (s.kind === 'fungal' ? 1.5 : 2.0) * SCALE.particle), 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -1392,13 +1393,13 @@ export class TerrariumRenderer {
       ctx.strokeStyle = 'rgba(236, 234, 226, 0.45)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(px - 10, py);
-      ctx.lineTo(px + 10, py);
-      ctx.moveTo(px, py - 10);
-      ctx.lineTo(px, py + 10);
+      ctx.moveTo(px - 8, py);
+      ctx.lineTo(px + 8, py);
+      ctx.moveTo(px, py - 8);
+      ctx.lineTo(px, py + 8);
       ctx.stroke();
     } else {
-      const rad = tool === 'excavate' ? 7 * sx : tool === 'rain' || tool === 'sediment' || tool === 'litter' || tool === 'water' ? 8 * sx : 14;
+      const rad = (tool === 'excavate' ? 6 * sx : tool === 'rain' || tool === 'sediment' || tool === 'litter' || tool === 'water' ? 8 * sx : 14) * SCALE.cursor;
       ctx.strokeStyle = tool === 'rain' || tool === 'water' ? 'rgba(130, 206, 235, 0.72)' : tool === 'spore' ? 'rgba(238, 218, 152, 0.75)' : tool === 'plant' ? 'rgba(104, 196, 134, 0.78)' : 'rgba(236, 234, 226, 0.58)';
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1.2;

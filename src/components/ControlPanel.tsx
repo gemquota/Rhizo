@@ -14,7 +14,7 @@ import {
   Trees,
   X,
 } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BrushTool,
   FAUNA_CATALOG,
@@ -47,6 +47,16 @@ interface ControlPanelProps {
   onToggleLabels: () => void;
   startEmpty: boolean;
   onToggleStartEmpty: () => void;
+  seed: string;
+  onApplySeed: (seed: string) => void;
+  onRandomSeed: () => void;
+  onCopyShareLink: () => void;
+  onSaveWorld: () => void;
+  onLoadWorld: () => void;
+  onExportWorld: () => void;
+  onImportWorld: (file: File) => void;
+  worldStatus: string;
+  perfMs: number;
   metrics: SimMetrics;
 }
 
@@ -195,8 +205,20 @@ export function ControlPanel({
   onToggleLabels,
   startEmpty,
   onToggleStartEmpty,
+  seed,
+  onApplySeed,
+  onRandomSeed,
+  onCopyShareLink,
+  onSaveWorld,
+  onLoadWorld,
+  onExportWorld,
+  onImportWorld,
+  worldStatus,
+  perfMs,
   metrics,
 }: ControlPanelProps) {
+  const [seedDraft, setSeedDraft] = useState(seed);
+  useEffect(() => setSeedDraft(seed), [seed]);
   const isPaused = params.timeScale === 0;
   const [speciesCat, setSpeciesCat] = useState<FloraCategory>('Trees');
   const [faunaCat, setFaunaCat] = useState<FaunaCategory>('Soil');
@@ -298,6 +320,83 @@ export function ControlPanel({
               className="h-3.5 w-3.5 accent-[#52a675] cursor-pointer"
             />
           </label>
+        </section>
+
+        {/* World: seed, share, save/load */}
+        <section className="border-b border-[#242b26]/80 px-4 py-3">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-medium text-[#9aa39a]">World</h2>
+            <span className="font-mono text-[10px] tabular-nums text-[#7f897f]" title="Average fixed-step simulation time">
+              step {perfMs.toFixed(2)} ms
+            </span>
+          </div>
+          <label className="block text-[11px] text-[#a7b0a6]">
+            Seed
+            <span className="mt-1 flex gap-1.5">
+              <input
+                type="text"
+                value={seedDraft}
+                onChange={(e) => setSeedDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') onApplySeed(seedDraft);
+                }}
+                maxLength={64}
+                aria-label="World seed"
+                className="min-w-0 flex-1 rounded-md border border-[#2c362e] bg-[#0e1210]/80 px-2 py-1.5 font-mono text-[11px] text-[#eceae2] outline-none focus:border-[#52a675]/70"
+              />
+              <button
+                type="button"
+                onClick={() => onApplySeed(seedDraft)}
+                className="shrink-0 rounded-md bg-[#243128] px-2.5 py-1.5 text-[11px] font-medium text-[#eceae2] transition-colors hover:bg-[#2c3b30] cursor-pointer"
+              >
+                Apply
+              </button>
+              <button
+                type="button"
+                onClick={onRandomSeed}
+                className="shrink-0 rounded-md bg-[#1b211d] px-2.5 py-1.5 text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#252e27] hover:text-[#eceae2] cursor-pointer"
+              >
+                Random
+              </button>
+            </span>
+          </label>
+          <div className="mt-2 grid grid-cols-3 gap-1">
+            <button type="button" onClick={onCopyShareLink} className="rounded-md bg-[#181e1a]/90 px-2 py-1.5 text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#202722] hover:text-[#e2e0d7] cursor-pointer">
+              Share link
+            </button>
+            <button type="button" onClick={onSaveWorld} className="rounded-md bg-[#181e1a]/90 px-2 py-1.5 text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#202722] hover:text-[#e2e0d7] cursor-pointer">
+              Save
+            </button>
+            <button type="button" onClick={onLoadWorld} className="rounded-md bg-[#181e1a]/90 px-2 py-1.5 text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#202722] hover:text-[#e2e0d7] cursor-pointer">
+              Load
+            </button>
+            <button type="button" onClick={onExportWorld} className="rounded-md bg-[#181e1a]/90 px-2 py-1.5 text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#202722] hover:text-[#e2e0d7] cursor-pointer">
+              Export
+            </button>
+            <label className="rounded-md bg-[#181e1a]/90 px-2 py-1.5 text-center text-[11px] text-[#c5c4bc] transition-colors hover:bg-[#202722] hover:text-[#e2e0d7] cursor-pointer">
+              Import
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                aria-label="Import world snapshot file"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onImportWorld(file);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+          {worldStatus && (
+            <p className="mt-2 text-[11px] leading-relaxed text-[#8ecf96]" aria-live="polite">
+              {worldStatus}
+            </p>
+          )}
+          <p className="mt-1.5 text-[10px] leading-relaxed text-[#727c73]">
+            Same seed + preset + parameters always grows the same world. Share links encode those;
+            Save/Export store the full world state.
+          </p>
         </section>
 
         {/* Field Tools */}
