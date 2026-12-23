@@ -9,7 +9,7 @@
  */
 import type { TerrariumEngine } from './engine';
 import { clamp, hash2D, HYPHA_CARBON, SPECIES_TRAITS } from './constants';
-import { Material, PlantSpecies, DEFAULT_PARAMS, RainDrop, SplashParticle, SporeParticle, HyphaNode, HyphaPulse, FungalGenet, Mushroom, Plant, Earthworm, WormCocoon, Flatworm, Springtail, Snail, Slug, Arthropod, Mammal, WombatScat, Frog, Robin, FaunaBrushId, PondCritter, Pollinator, BudgetLedgerState, SimMetrics } from './types';
+import { COLUMN_WIDTH, Material, PlantSpecies, DEFAULT_PARAMS, RainDrop, SplashParticle, SporeParticle, HyphaNode, HyphaPulse, FungalGenet, Mushroom, Plant, Earthworm, WormCocoon, Flatworm, Springtail, Snail, Slug, Arthropod, Mammal, WombatScat, Frog, Robin, FaunaBrushId, PondCritter, Pollinator, BudgetLedgerState, SimMetrics } from './types';
 import { SNAPSHOT_VERSION, SNAPSHOT_KIND, WorldSnapshot, SnapshotError, encodeBytes, decodeBytes, quantise01, dequantise01, quantisePh, dequantisePh, parseSnapshot } from './snapshot';
 import { createRngStreams, rngStreamStates, restoreRngStreams, normaliseSeed } from './rng';
 import { plantScaleFor } from './scale';
@@ -117,12 +117,34 @@ export function serializeSnapshot(engine: TerrariumEngine): WorldSnapshot {
  */
 export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown): WorldSnapshot {
   const snap = parseSnapshot(input);
-  if (snap.width !== engine.width || snap.height !== engine.height) {
+  // v1-v3 snapshots carry the 320x340 grid; v4 the 640x680 grid.
+  // Legacy fields are upsampled 2x2 (each old cell becomes four
+  // identical quarter-area cells, preserving concentrations and
+  // budget mass). Entities are world-unit coordinates in all
+  // versions and restore unchanged.
+  const legacyGrid = snap.width === engine.worldWidth && snap.height === engine.worldHeight;
+  if (!legacyGrid && (snap.width !== engine.width || snap.height !== engine.height)) {
     throw new SnapshotError(
       `Snapshot world is ${snap.width}x${snap.height}, this build is ${engine.width}x${engine.height}`,
     );
   }
-  const size = engine.size;
+  const size = snap.width * snap.height;
+  const upsample = (bytes: Uint8Array): Uint8Array => {
+    if (!legacyGrid) return bytes;
+    const out = new Uint8Array(engine.size);
+    const sw = snap.width;
+    for (let y = 0; y < snap.height; y++) {
+      for (let x = 0; x < sw; x++) {
+        const v = bytes[y * sw + x];
+        const o = (y * 2) * engine.width + x * 2;
+        out[o] = v;
+        out[o + 1] = v;
+        out[o + engine.width] = v;
+        out[o + engine.width + 1] = v;
+      }
+    }
+    return out;
+  };
   // Decode/validate all fields first.
   const material = decodeBytes(snap.fields.material, size, 'material');
   const moisture = decodeBytes(snap.fields.moisture, size, 'moisture');
@@ -142,7 +164,7 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   const burrow = decodeBytes(snap.fields.burrow, size, 'burrow');
   const strata = decodeBytes(snap.fields.strata, size, 'strata');
   const grain = snap.fields.grain ? decodeBytes(snap.fields.grain, size, 'grain') : null;
-  if (snap.surfaceWater.length !== engine.width || snap.rootStabilization.length !== engine.width) {
+  if (snap.surfaceWater.length !== snap.width || snap.rootStabilization.length !== snap.width) {
     throw new SnapshotError('Snapshot surface data has the wrong width');
   }
   for (const value of [...snap.surfaceWater, ...snap.rootStabilization]) {
@@ -173,25 +195,26 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   engine.simTime = snap.simTime;
   engine.strataClock = snap.strataClock;
   engine.accumulator = 0;
-  engine.material.set(material);
-  dequantise01(moisture, engine.moisture);
-  dequantise01(organic, engine.organic);
+  engine.material.set(upsample(material));
+  dequantise01(upsample(moisture), engine.moisture);
+  dequantise01(upsample(organic), engine.organic);
   if (nitrogenField && phosphorusField) {
-    dequantise01(nitrogenField, engine.nitrogen);
-    dequantise01(phosphorusField, engine.phosphorus);
+    dequantise01(upsample(nitrogenField), engine.nitrogen);
+    dequantise01(upsample(phosphorusField), engine.phosphorus);
   } else if (legacyNutrients) {
     // Pre-tranche-7 snapshot: split the combined nutrient field into
     // nitrogen/phosphorus at the documented 72:28 tissue ratio.
-    for (let i = 0; i < size; i++) {
-      const total = legacyNutrients[i] / 255;
+    const upsampled = upsample(legacyNutrients);
+    for (let i = 0; i < engine.size; i++) {
+      const total = upsampled[i] / 255;
       engine.nitrogen[i] = total * NITROGEN_SHARE;
       engine.phosphorus[i] = total * PHOSPHORUS_SHARE;
     }
   }
-  dequantise01(compaction, engine.compaction);
-  dequantisePh(ph, engine.phField);
-  dequantise01(oxygen, engine.oxygenField);
-  dequantise01(mycelium, engine.myceliumField);
+  dequantise01(upsample(compaction), engine.compaction);
+  dequantisePh(upsample(ph), engine.phField);
+  dequantise01(upsample(oxygen), engine.oxygenField);
+  dequantise01(upsample(mycelium), engine.myceliumField);
   engine.myceliumActiveMark.fill(0);
   engine.myceliumActiveCount = 0;
   for (let i = 0; i < engine.size; i++) {
@@ -200,19 +223,29 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
       engine.myceliumActiveCells[engine.myceliumActiveCount++] = i;
     }
   }
-  dequantise01(burrow, engine.burrowField);
-  dequantise01(strata, engine.strataLayer);
+  dequantise01(upsample(burrow), engine.burrowField);
+  dequantise01(upsample(strata), engine.strataLayer);
   if (grain) {
-    dequantise01(grain, engine.grainSeed);
+    dequantise01(upsample(grain), engine.grainSeed);
   } else {
     for (let i = 0; i < engine.size; i++) {
       const x = i % engine.width;
       const y = (i / engine.width) | 0;
-      engine.grainSeed[i] = hash2D(x * 1.31, y * 1.73);
+      engine.grainSeed[i] = hash2D(x * 0.5 * 1.31, y * 0.5 * 1.73);
     }
   }
-  engine.surfaceWater.set(snap.surfaceWater);
-  engine.rootStabilization.set(snap.rootStabilization);
+  if (legacyGrid) {
+    // Per-column depth/fraction duplicated into both half-columns.
+    for (let x = 0; x < snap.width; x++) {
+      engine.surfaceWater[x * 2] = snap.surfaceWater[x];
+      engine.surfaceWater[x * 2 + 1] = snap.surfaceWater[x];
+      engine.rootStabilization[x * 2] = snap.rootStabilization[x];
+      engine.rootStabilization[x * 2 + 1] = snap.rootStabilization[x];
+    }
+  } else {
+    engine.surfaceWater.set(snap.surfaceWater);
+    engine.rootStabilization.set(snap.rootStabilization);
+  }
   engine.recomputeSurfaceHeights();
 
   const e = snap.entities;
@@ -265,7 +298,7 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 };
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0, burial: 0 };
     } else {
       if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
       if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
@@ -313,10 +346,10 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
       // Pre-spore snapshots: a genet with hyphae was established; one
       // without is treated as a dormant spore at the world centre.
       if (!genet.stage) genet.stage = genet.nodeCount > 0 ? 'established' : 'dormant';
-      genet.sporeX = Number.isFinite(genet.sporeX) ? genet.sporeX : engine.width / 2;
+      genet.sporeX = Number.isFinite(genet.sporeX) ? genet.sporeX : engine.worldWidth / 2;
       genet.sporeY = Number.isFinite(genet.sporeY)
         ? genet.sporeY
-        : engine.surfaceY[Math.floor(engine.width / 2)] + 4;
+        : engine.surfaceAt(engine.worldWidth / 2) + 4;
       genet.germination = Number.isFinite(genet.germination)
         ? genet.germination
         : genet.stage === 'established'
@@ -349,10 +382,7 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   engine.myceliumOwnerField.fill(0);
   engine.myceliumOwnerStrength.fill(0);
   for (const h of engine.hyphae) {
-    const ci = engine.idx(
-      clamp(Math.floor(h.x), 0, engine.width - 1),
-      clamp(Math.floor(h.y), 0, engine.height - 1),
-    );
+    const ci = engine.cellIndexAt(h.x, h.y);
     engine.myceliumOwnerField[ci] = h.colonyId;
     engine.myceliumOwnerStrength[ci] = Math.max(engine.myceliumOwnerStrength[ci], 0.36);
   }
@@ -389,8 +419,8 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   engine.nextMushroomId = snap.counters.nextMushroomId;
   engine.nextPlantId = snap.counters.nextPlantId;
   engine.nextFaunaId = snap.counters.nextFaunaId;
-  engine.initialSolidCells = snap.counters.initialSolidCells;
-  engine.solidCells = snap.counters.solidCells;
+  engine.initialSolidCells = snap.counters.initialSolidCells * (legacyGrid ? 4 : 1);
+  engine.solidCells = snap.counters.solidCells * (legacyGrid ? 4 : 1);
   engine.sedAccumulator = snap.timers.sedAccumulator;
   engine.rainAccumulator = snap.timers.rainAccumulator;
   engine.hydroTimer = snap.timers.hydroTimer;
@@ -458,7 +488,7 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
   let pSum = 0;
   let phSum = 0;
   let waterVol = 0;
-  for (let x = 0; x < engine.width; x++) waterVol += engine.surfaceWater[x];
+  for (let x = 0; x < engine.width; x++) waterVol += engine.surfaceWater[x] * COLUMN_WIDTH;
 
   for (let i = 0; i < engine.size; i += 4) {
     const mat = engine.material[i];
@@ -554,9 +584,9 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
     phosphorusLimitedPlants: engine.plants.filter((p) => p.limitingNutrient === 'phosphorus').length,
     avgPh: soilCount ? Math.round((phSum / soilCount) * 10) / 10 : 6.5,
     surfaceWaterVol: Math.round(waterVol * 10) / 10,
-    floodDepth: waterVol / engine.width,
+    floodDepth: waterVol / engine.worldWidth,
     floodPhase: engine.preset === 'floodplain' ? engine.floodPhaseAt(engine.simTime) : 'none',
-    sedimentAccrued: Math.round(((engine.solidCells - engine.initialSolidCells) / engine.width) * 0.8 * 10) / 10,
+    sedimentAccrued: Math.round((((engine.solidCells - engine.initialSolidCells) / 4) / engine.worldWidth) * 0.8 * 10) / 10,
     ecosystemPhase:
       engine.plants.length === 0 && engine.hyphae.length < 10
         ? 'Bare Mineral'
@@ -570,6 +600,7 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
     budgets: engine.budgetMetrics(),
     budgetFluxes: { ...engine.ledger.fluxes },
     plantDeaths:
+      (engine.ledger.plantDeathsByCause.burial ?? 0) +
       engine.ledger.plantDeathsByCause.drought +
       engine.ledger.plantDeathsByCause.waterlogging +
       engine.ledger.plantDeathsByCause.starvation +

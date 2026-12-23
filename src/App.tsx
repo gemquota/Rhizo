@@ -1,4 +1,4 @@
-import { Maximize2, Minus, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { Maximize2, Minus, Monitor, Plus, RotateCcw, SlidersHorizontal, Smartphone } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
 import { ExperimentPanel, ExperimentView } from './components/ExperimentPanel';
@@ -16,8 +16,8 @@ import {
   BrushTool,
   DEFAULT_PARAMS,
   FaunaBrushId,
-  GRID_H,
-  GRID_W,
+  WORLD_H,
+  WORLD_W,
   Material,
   PRESETS,
   presetParams,
@@ -156,18 +156,34 @@ const INITIAL_METRICS: SimMetrics = {
   },
   budgetFluxes: {},
   plantDeaths: 0,
-  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 },
+  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0, burial: 0 },
   avgPlantHealth: 1,
   totalBiomass: 0,
 };
 
 const DEFAULT_CAMERA: CameraState = {
   zoom: 1,
-  panX: GRID_W * 0.5,
-  panY: GRID_H * 0.64,
+  panX: WORLD_W * 0.5,
+  panY: WORLD_H * 0.64,
 };
 
 const START_EMPTY_KEY = 'rhizosphere:startEmpty';
+
+export type OrientationMode = 'portrait' | 'landscape';
+const ORIENTATION_KEY = 'rhizosphere:orientation';
+
+/** Stored orientation choice, else auto from viewport aspect. */
+function readOrientationPref(): OrientationMode {
+  try {
+    const stored = window.localStorage.getItem(ORIENTATION_KEY);
+    if (stored === 'portrait' || stored === 'landscape') return stored;
+  } catch {
+    // fall through to auto
+  }
+  return typeof window !== 'undefined' && window.innerHeight > window.innerWidth
+    ? 'portrait'
+    : 'landscape';
+}
 
 function readStartEmptyPref(): boolean {
   try {
@@ -262,6 +278,22 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : false,
   );
+  const [orientation, setOrientation] = useState<OrientationMode>(() => readOrientationPref());
+  const orientationRef = useRef<OrientationMode>(orientation);
+  useEffect(() => {
+    orientationRef.current = orientation;
+  }, [orientation]);
+  const toggleOrientation = useCallback(() => {
+    setOrientation((prev) => {
+      const next: OrientationMode = prev === 'portrait' ? 'landscape' : 'portrait';
+      try {
+        window.localStorage.setItem(ORIENTATION_KEY, next);
+      } catch {
+        // persistence is best-effort
+      }
+      return next;
+    });
+  }, []);
   const [zoomPct, setZoomPct] = useState(100);
   const [probe, setProbe] = useState<ProbeReading | null>(null);
   const [probePos, setProbePos] = useState<{ x: number; y: number } | null>(null);
@@ -346,7 +378,7 @@ export default function App() {
       const cur = renderer.clampCamera(cameraRef.current, w, h);
       const worldBefore = renderer.screenToWorld(sx, sy, w, h, cur);
       const nextZoom = Math.min(18, Math.max(1, cur.zoom * factor));
-      const nextScale = Math.max(w / GRID_W, h / GRID_H) * nextZoom;
+      const nextScale = Math.max(w / WORLD_W, h / WORLD_H) * nextZoom;
       const nextPanX = worldBefore.x - (sx - w * 0.5) / nextScale;
       const nextPanY = worldBefore.y - (sy - h * 0.5) / nextScale;
       applyClampedCamera({ zoom: nextZoom, panX: nextPanX, panY: nextPanY });
@@ -465,19 +497,36 @@ export default function App() {
         }
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        const half = Math.floor(canvas.width / 2);
-        ctx.drawImage(offscreenARef.current, 0, 0, half, canvas.height, 0, 0, half, canvas.height);
-        ctx.drawImage(
-          offscreenBRef.current,
-          half,
-          0,
-          canvas.width - half,
-          canvas.height,
-          half,
-          0,
-          canvas.width - half,
-          canvas.height,
-        );
+        if (orientationRef.current === 'portrait') {
+          // Portrait: A stacked over B.
+          const half = Math.floor(canvas.height / 2);
+          ctx.drawImage(offscreenARef.current, 0, 0, canvas.width, half, 0, 0, canvas.width, half);
+          ctx.drawImage(
+            offscreenBRef.current,
+            0,
+            half,
+            canvas.width,
+            canvas.height - half,
+            0,
+            half,
+            canvas.width,
+            canvas.height - half,
+          );
+        } else {
+          const half = Math.floor(canvas.width / 2);
+          ctx.drawImage(offscreenARef.current, 0, 0, half, canvas.height, 0, 0, half, canvas.height);
+          ctx.drawImage(
+            offscreenBRef.current,
+            half,
+            0,
+            canvas.width - half,
+            canvas.height,
+            half,
+            0,
+            canvas.width - half,
+            canvas.height,
+          );
+        }
         ctx.restore();
       } else if (session && experimentViewRef.current === 'b') {
         if (!rendererBRef.current) rendererBRef.current = new TerrariumRenderer();
@@ -820,12 +869,17 @@ export default function App() {
     return { gx: world.x, gy: world.y, lx, ly, w: rect.width, h: rect.height };
   }, []);
 
-  /** World under the pointer: B in B view, by half in split view, else A. */
-  const engineForPointer = useCallback((lx: number, stageWidth: number) => {
+  /** World under the pointer: B in B view, by half in split view
+   * (right half in landscape, bottom half in portrait), else A. */
+  const engineForPointer = useCallback((lx: number, stageWidth: number, ly = 0, stageHeight = 0) => {
     const session = sessionRef.current;
     if (!session) return engineRef.current;
     if (experimentViewRef.current === 'b') return session.b;
-    if (experimentViewRef.current === 'split' && lx >= stageWidth / 2) return session.b;
+    if (experimentViewRef.current === 'split') {
+      const inB =
+        orientationRef.current === 'portrait' ? ly >= stageHeight / 2 : lx >= stageWidth / 2;
+      if (inB) return session.b;
+    }
     return session.a;
   }, []);
 
@@ -850,7 +904,7 @@ export default function App() {
       }
 
       isPointerDownRef.current = true;
-      brushEngineRef.current = engineForPointer(coords.lx, coords.w);
+      brushEngineRef.current = engineForPointer(coords.lx, coords.w, coords.ly, coords.h);
       hoverGridRef.current = { x: coords.gx, y: coords.gy };
       panLastRef.current = { x: coords.lx, y: coords.ly };
 
@@ -893,7 +947,7 @@ export default function App() {
           const targetZoom = Math.min(18, Math.max(1, pinchStartZoomRef.current * (dist / pinchStartDistRef.current)));
           const { w, h } = stageSizeRef.current;
           const worldBefore = renderer.screenToWorld(midX, midY, w, h, cameraRef.current);
-          const nextScale = Math.max(w / GRID_W, h / GRID_H) * targetZoom;
+          const nextScale = Math.max(w / WORLD_W, h / WORLD_H) * targetZoom;
           applyClampedCamera({
             zoom: targetZoom,
             panX: worldBefore.x - (midX - w * 0.5) / nextScale,
@@ -908,7 +962,7 @@ export default function App() {
         const dy = coords.ly - panLastRef.current.y;
         panLastRef.current = { x: coords.lx, y: coords.ly };
         const { w, h } = stageSizeRef.current;
-        const scale = Math.max(w / GRID_W, h / GRID_H) * cameraRef.current.zoom;
+        const scale = Math.max(w / WORLD_W, h / WORLD_H) * cameraRef.current.zoom;
         applyClampedCamera({
           zoom: cameraRef.current.zoom,
           panX: cameraRef.current.panX - dx / scale,
@@ -922,7 +976,7 @@ export default function App() {
 
       hoverGridRef.current = { x: coords.gx, y: coords.gy };
       if (!isPointerDownRef.current) {
-        brushEngineRef.current = engineForPointer(coords.lx, coords.w);
+        brushEngineRef.current = engineForPointer(coords.lx, coords.w, coords.ly, coords.h);
       }
       setProbePos({ x: coords.lx, y: coords.ly });
       if (toolRef.current === 'inspect') {
@@ -980,38 +1034,19 @@ export default function App() {
     !isPanningRef.current &&
     probe.material !== Material.Air;
 
-  const drawerOffsetRight = drawerOpen ? 'lg:right-[336px]' : 'right-3';
+  const portrait = orientation === 'portrait';
+  const drawerOffsetRight = 'right-3';
 
   return (
-    <div
-      ref={stageRef}
-      className="fixed inset-0 h-screen w-screen overflow-hidden bg-[#0e1210] text-[#eceae2]"
-    >
-      {/* Edge-to-Edge Full-Screen Canvas */}
-      <canvas
-        ref={canvasRef}
-        onPointerMove={handlePointerMove}
-        onPointerDown={handlePointerDown}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onPointerLeave={handlePointerLeave}
-        onDoubleClick={handleDoubleClick}
-        onContextMenu={(e) => e.preventDefault()}
-        className={`block h-full w-full touch-none select-none ${
-          tool === 'inspect' ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-        }`}
-        aria-label="Full-screen interactive soil, rainfall, mycelium, and botanical simulation canvas"
-      />
-
-      {/* Minimal Floating 3-Zone Top Bar */}
-      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-40 flex h-12 items-center justify-between gap-4 border-b border-[#242b26]/70 bg-[#0f1311]/72 px-4 backdrop-blur-md">
+    <div className="fixed inset-0 flex h-dvh w-screen flex-col overflow-hidden bg-[#0e1210] text-[#eceae2]">
+      <header className="pointer-events-auto relative z-40 flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[#242b26]/70 bg-[#0f1311]/72 px-4 backdrop-blur-md">
         {/* Zone 1: Wordmark */}
         <h1 className="font-[family-name:var(--font-display)] text-lg font-medium tracking-tight text-[#eceae2] whitespace-nowrap shrink-0">
           Rhizosphere
         </h1>
 
         {/* Zone 2: Preset selector links */}
-        <nav className="hidden md:flex items-center gap-4 lg:gap-6" aria-label="Terrain presets">
+        <nav className={`${portrait ? 'hidden' : 'hidden md:flex'} items-center gap-4 lg:gap-6`} aria-label="Terrain presets">
           {PRESETS.map((p) => {
             const active = preset === p.id;
             return (
@@ -1037,6 +1072,21 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={toggleOrientation}
+            aria-pressed={portrait}
+            title={portrait ? 'Switch to landscape layout' : 'Switch to portrait layout'}
+            aria-label={portrait ? 'Switch to landscape layout' : 'Switch to portrait layout'}
+            className="flex items-center gap-1.5 rounded-md border border-[#2c362e] bg-[#161c18]/85 px-2.5 py-1.5 text-xs font-medium text-[#eceae2] transition-colors hover:bg-[#232c25] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {portrait ? (
+              <Smartphone className="h-3.5 w-3.5 text-[#88c49c]" />
+            ) : (
+              <Monitor className="h-3.5 w-3.5 text-[#88c49c]" />
+            )}
+            <span className="hidden sm:inline">{portrait ? 'Portrait' : 'Landscape'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setDrawerOpen((v) => !v)}
             aria-expanded={drawerOpen}
             className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -1058,9 +1108,24 @@ export default function App() {
           </button>
         </div>
       </header>
-
+      <div className={`flex min-h-0 flex-1 ${portrait ? 'flex-col' : 'flex-row'}`}>
+        <div ref={stageRef} className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+      <canvas
+        ref={canvasRef}
+        onPointerMove={handlePointerMove}
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={handlePointerLeave}
+        onDoubleClick={handleDoubleClick}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`absolute inset-0 block h-full w-full touch-none select-none ${
+          tool === 'inspect' ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+        }`}
+        aria-label="Full-screen interactive soil, rainfall, mycelium, and botanical simulation canvas"
+      />
       {/* Mobile Preset Strip (below md) */}
-      <div className="pointer-events-auto fixed top-14 left-2.5 right-2.5 z-20 flex md:hidden items-center gap-1 overflow-x-auto pb-0.5">
+      <div className={`pointer-events-auto absolute top-2 left-2.5 right-2.5 z-20 ${portrait ? 'flex' : 'flex md:hidden'} items-center gap-1 overflow-x-auto pb-0.5`}>
         {PRESETS.map((p) => (
           <button
             key={p.id}
@@ -1080,18 +1145,18 @@ export default function App() {
       {/* Experiment world labels + split divider */}
       {experimentActive && experimentView === 'split' && (
         <>
-          <div className="pointer-events-none fixed top-0 bottom-0 left-1/2 z-10 w-px bg-[#eceae2]/35" aria-hidden="true" />
-          <div className="pointer-events-none fixed top-24 left-3 z-20 rounded border border-[#52a675]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#95cf9f] backdrop-blur-sm md:top-14">
+          <div className={`pointer-events-none absolute z-10 bg-[#eceae2]/35 ${portrait ? 'left-0 right-0 top-1/2 h-px' : 'top-0 bottom-0 left-1/2 w-px'}`} aria-hidden="true" />
+          <div className="pointer-events-none absolute top-12 left-3 z-20 rounded border border-[#52a675]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#95cf9f] backdrop-blur-sm">
             A · control
           </div>
-          <div className={`pointer-events-none fixed top-24 right-3 z-20 rounded border border-[#e0a458]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#e0a458] backdrop-blur-sm md:top-14 ${drawerOpen ? 'lg:right-[340px]' : ''}`}>
+          <div className={`pointer-events-none absolute z-20 rounded border border-[#e0a458]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#e0a458] backdrop-blur-sm ${portrait ? 'left-3 top-[calc(50%+8px)]' : 'right-3 top-12'}`}>
             B · treatment
           </div>
         </>
       )}
       {experimentActive && experimentView !== 'split' && (
         <div
-          className={`pointer-events-none fixed top-24 left-3 z-20 rounded border bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] backdrop-blur-sm md:top-14 ${
+          className={`pointer-events-none absolute top-12 left-3 z-20 rounded border bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] backdrop-blur-sm ${
             experimentView === 'a'
               ? 'border-[#52a675]/60 text-[#95cf9f]'
               : 'border-[#e0a458]/60 text-[#e0a458]'
@@ -1102,7 +1167,7 @@ export default function App() {
       )}
 
       {/* Bottom-left View Layer Switcher */}
-      <div className="pointer-events-auto fixed bottom-3 left-3 z-20 flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-md border border-[#2a332c]/90 bg-[#101412]/80 p-0.5 backdrop-blur-md">
+      <div className="pointer-events-auto absolute bottom-3 left-3 z-20 flex max-w-[calc(100%-24px)] items-center gap-0.5 overflow-x-auto rounded-md border border-[#2a332c]/90 bg-[#101412]/80 p-0.5 backdrop-blur-md">
         {LAYERS.map((l) => {
           const active = layer === l.id;
           return (
@@ -1122,7 +1187,7 @@ export default function App() {
 
       {/* Bottom-right Zoom HUD & Analytical Legend (shifts cleanly left of open desktop drawer) */}
       <div
-        className={`pointer-events-auto fixed bottom-3 z-20 hidden sm:flex items-center gap-2 transition-all duration-200 ${drawerOffsetRight}`}
+        className={`pointer-events-auto absolute bottom-3 z-20 hidden sm:flex items-center gap-2 ${drawerOffsetRight}`}
       >
         {legend && (
           <div className="pointer-events-none flex items-center gap-2 rounded-md border border-[#2a332c]/90 bg-[#101412]/80 px-2.5 py-1.5 backdrop-blur-md">
@@ -1170,8 +1235,46 @@ export default function App() {
         </div>
       </div>
 
-      {/* Collapsible Floating Glass Controls Drawer */}
+      {/* Quiet Crosshair Soil Probe Tooltip */}
+      {showProbeCard && probe && probePos && (
+        <div
+          className="pointer-events-none absolute z-20 w-[196px] rounded-md border border-[#2e3830] bg-[#101512]/90 px-3 py-2 text-[11px] backdrop-blur-md"
+          style={{
+            left: Math.min(Math.max(12, probePos.x + 14), Math.max(12, stageSizeRef.current.w - 212)),
+            top: Math.min(Math.max(12, probePos.y - 12), Math.max(12, stageSizeRef.current.h - 178)),
+          }}
+        >
+          <div className="mb-1.5 flex items-baseline justify-between border-b border-[#232b25] pb-1">
+            <span className="font-medium text-[#eceae2]">{probe.materialLabel}</span>
+            <span className="font-mono tabular-nums text-[#8f998f]">-{probe.depthCm} cm</span>
+          </div>
+          <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px]">
+            <span className="text-[#8e978e]">Moisture</span>
+            <span className="text-right font-mono tabular-nums text-[#9ed0e4]">{probe.moisture}%</span>
+            <span className="text-[#8e978e]">Organic</span>
+            <span className="text-right font-mono tabular-nums text-[#cfa878]">{probe.organic}%</span>
+            <span className="text-[#8e978e]">Nitrogen</span>
+            <span className="text-right font-mono tabular-nums text-[#8ecf96]">{probe.nitrogen}%</span>
+            <span className="text-[#8e978e]">Phosphorus</span>
+            <span className="text-right font-mono tabular-nums text-[#e0a8d8]">{probe.phosphorus}%</span>
+            <span className="text-[#8e978e]">Mycelium</span>
+            <span className="text-right font-mono tabular-nums text-[#e6d7ae]">{probe.mycelium}%</span>
+            <span className="text-[#8e978e]">pH</span>
+            <span className="text-right font-mono tabular-nums text-[#d8cf9c]">{probe.ph.toFixed(1)}</span>
+            <span className="text-[#8e978e]">Oxygen</span>
+            <span className="text-right font-mono tabular-nums text-[#94d4c6]">{probe.oxygen}%</span>
+            <span className="text-[#8e978e]">Light</span>
+            <span className="text-right font-mono tabular-nums text-[#f2d06b]">{probe.light}%</span>
+            <span className="text-[#8e978e]">Compaction</span>
+            <span className="text-right font-mono tabular-nums text-[#c5c4bc]">{probe.compaction}%</span>
+            <span className="text-[#8e978e]">Burrow</span>
+            <span className="text-right font-mono tabular-nums text-[#b8a28a]">{probe.burrow}%</span>
+          </div>
+        </div>
+      )}
+        </div>
       <ControlPanel
+        orientation={orientation}
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         params={params}
@@ -1223,44 +1326,7 @@ export default function App() {
           />
         }
       />
-
-      {/* Quiet Crosshair Soil Probe Tooltip */}
-      {showProbeCard && probe && probePos && (
-        <div
-          className="pointer-events-none fixed z-20 w-[196px] rounded-md border border-[#2e3830] bg-[#101512]/90 px-3 py-2 text-[11px] backdrop-blur-md"
-          style={{
-            left: Math.min(Math.max(12, probePos.x + 14), stageSizeRef.current.w - (drawerOpen && stageSizeRef.current.w >= 1024 ? 540 : 212)),
-            top: Math.min(Math.max(56, probePos.y - 12), stageSizeRef.current.h - 178),
-          }}
-        >
-          <div className="mb-1.5 flex items-baseline justify-between border-b border-[#232b25] pb-1">
-            <span className="font-medium text-[#eceae2]">{probe.materialLabel}</span>
-            <span className="font-mono tabular-nums text-[#8f998f]">-{probe.depthCm} cm</span>
-          </div>
-          <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px]">
-            <span className="text-[#8e978e]">Moisture</span>
-            <span className="text-right font-mono tabular-nums text-[#9ed0e4]">{probe.moisture}%</span>
-            <span className="text-[#8e978e]">Organic</span>
-            <span className="text-right font-mono tabular-nums text-[#cfa878]">{probe.organic}%</span>
-            <span className="text-[#8e978e]">Nitrogen</span>
-            <span className="text-right font-mono tabular-nums text-[#8ecf96]">{probe.nitrogen}%</span>
-            <span className="text-[#8e978e]">Phosphorus</span>
-            <span className="text-right font-mono tabular-nums text-[#e0a8d8]">{probe.phosphorus}%</span>
-            <span className="text-[#8e978e]">Mycelium</span>
-            <span className="text-right font-mono tabular-nums text-[#e6d7ae]">{probe.mycelium}%</span>
-            <span className="text-[#8e978e]">pH</span>
-            <span className="text-right font-mono tabular-nums text-[#d8cf9c]">{probe.ph.toFixed(1)}</span>
-            <span className="text-[#8e978e]">Oxygen</span>
-            <span className="text-right font-mono tabular-nums text-[#94d4c6]">{probe.oxygen}%</span>
-            <span className="text-[#8e978e]">Light</span>
-            <span className="text-right font-mono tabular-nums text-[#f2d06b]">{probe.light}%</span>
-            <span className="text-[#8e978e]">Compaction</span>
-            <span className="text-right font-mono tabular-nums text-[#c5c4bc]">{probe.compaction}%</span>
-            <span className="text-[#8e978e]">Burrow</span>
-            <span className="text-right font-mono tabular-nums text-[#b8a28a]">{probe.burrow}%</span>
-          </div>
-        </div>
-      )}
+      </div>
     </div>
   );
 }

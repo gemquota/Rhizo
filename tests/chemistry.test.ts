@@ -145,7 +145,7 @@ test('roots: multiple primaries, branching orders, species architecture', () => 
   engine.advanceFixedSteps(18000); // 300 sim-seconds
   const trees = engine.plants.filter((p) => ['oak', 'birch', 'pine', 'willow', 'aspen'].includes(p.species));
   assert.ok(trees.length >= 5, 'trees present');
-  const primaries = trees.map((p) => p.roots.filter((r) => r.parentId === null).length);
+  const primaries = trees.map((p) => p.roots.filter((r) => r.depth <= 1 && (r.order ?? 0) === 0).length); // crown + primaries
   assert.ok(Math.max(...primaries) >= 5, `mature tree primaries ${primaries.join(',')}`);
   const orders = new Set(trees.flatMap((p) => p.roots.map((r) => r.order ?? 0)));
   assert.ok(orders.size >= 3, `root branching orders ${[...orders].join(',')}`);

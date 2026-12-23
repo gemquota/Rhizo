@@ -27,8 +27,11 @@ import {
   SimParams,
 } from '../simulation/types';
 import { SLIDER_GROUPS } from './paramDefs';
+import { VERSION_INFO } from '../version';
 
 interface ControlPanelProps {
+  /** Layout orientation: side drawer (landscape) or bottom panel (portrait). */
+  orientation?: 'portrait' | 'landscape';
   open: boolean;
   onClose: () => void;
   params: SimParams;
@@ -110,6 +113,7 @@ function SliderRow({ label, value, displayValue, min, max, onChange }: SliderRow
 }
 
 export function ControlPanel({
+  orientation = 'landscape',
   open,
   onClose,
   params,
@@ -164,8 +168,10 @@ export function ControlPanel({
 
   return (
     <aside
-      className={`fixed top-12 bottom-0 right-0 z-30 flex w-[min(324px,92vw)] flex-col border-l border-[#273029]/90 bg-[#101412]/88 backdrop-blur-md transition-transform duration-200 ease-out ${
-        open ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none'
+      className={`z-30 flex shrink-0 flex-col bg-[#101412]/88 backdrop-blur-md transition-all duration-200 ease-out ${
+        orientation === 'portrait'
+          ? `w-full border-t border-[#273029]/90 ${open ? 'h-[min(44dvh,440px)] pointer-events-auto' : 'h-0 overflow-hidden pointer-events-none'}`
+          : `h-full border-l border-[#273029]/90 ${open ? 'w-[min(324px,92vw)] pointer-events-auto' : 'w-0 overflow-hidden pointer-events-none'}`
       }`}
       aria-label="Simulation controls"
       aria-hidden={!open}
@@ -632,7 +638,7 @@ export function ControlPanel({
               {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.waterlogging}{' '}
               waterlogging · {metrics.plantDeathsByCause.starvation} starvation ·{' '}
               {metrics.plantDeathsByCause.shade} shade · {metrics.plantDeathsByCause.ph} pH ·{' '}
-              {metrics.plantDeathsByCause.senescence} senescence). Ground light{' '}
+              {metrics.plantDeathsByCause.senescence} senescence · {metrics.plantDeathsByCause.burial ?? 0} burial). Ground light{' '}
               {Math.round(metrics.avgGroundLight * 100)}% of incoming under the canopy. Liebig-limited: {metrics.nitrogenLimitedPlants} plants by N, {metrics.phosphorusLimitedPlants} by P.
             </p>
           </div>
@@ -706,6 +712,9 @@ export function ControlPanel({
           </p>
         </section>
       </div>
+      <footer className="shrink-0 border-t border-[#242b26]/80 px-4 py-2 font-mono text-[10px] text-[#7c857c]">
+        {VERSION_INFO.label} · world {VERSION_INFO.world} units
+      </footer>
     </aside>
   );
 }

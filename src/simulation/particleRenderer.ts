@@ -114,7 +114,7 @@ export function drawScaleOverlay(
   ctx.save();
   ctx.font = '400 10px "IBM Plex Mono", monospace';
   ctx.textBaseline = 'middle';
-  const refSurface = engine.surfaceY[12];
+  const refSurface = engine.surfaceAt(12);
   for (const cm of [0, 20, 40, 60, 80]) {
     const py = (refSurface + cm / 0.8) * sy + offsetY;
     if (py < 58 || py > height - 56) continue;
@@ -129,13 +129,13 @@ export function drawScaleOverlay(
 
   const rx = width - 16;
   ctx.textAlign = 'right';
-  const sTop = engine.surfaceY[engine.width - 20];
+  const sTop = engine.surfaceAt(engine.worldWidth - 20);
   for (const hz of [
     { label: 'O · Litter', y: sTop * sy + offsetY - 12 },
     { label: 'A · Humus', y: (sTop + 14) * sy + offsetY },
     { label: 'B · Alluvium', y: (sTop + 36) * sy + offsetY },
     { label: 'C · Subsoil', y: (sTop + 62) * sy + offsetY },
-    { label: 'R · Bedrock', y: (engine.height - 16) * sy + offsetY },
+    { label: 'R · Bedrock', y: (engine.worldHeight - 16) * sy + offsetY },
   ]) {
     if (hz.y < 58 || hz.y > height - 56) continue;
     ctx.fillStyle = 'rgba(236, 234, 226, 0.5)';

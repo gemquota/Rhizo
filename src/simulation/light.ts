@@ -22,7 +22,8 @@ import { clamp, SPECIES_TRAITS } from './constants';
 /** Leaf-area extinction per unit stamped density. */
 const EXTINCTION = 0.62;
 
-/** Season light multiplier / sun slant (columns shifted per row down). */
+/** Season light multiplier / sun slant (world units shifted per
+ * world unit down; numerically also columns per half-unit row). */
 function seasonLight(simTime: number): { intensity: number; slant: number } {
   const dayOfYear = Math.floor(simTime * 1.8) % 365;
   if (dayOfYear < 91) return { intensity: 0.92, slant: 0.16 }; // Spring
@@ -96,8 +97,8 @@ export function updateLightField(engine: TerrariumEngine): void {
         node.kind === 'mossStalk' ||
         node.kind === 'anubiasLeaf';
       if (!photosynthetic) continue;
-      const cx = Math.round(node.x);
-      const cy = Math.round(node.y);
+      const cx = Math.round(node.x * 2);
+      const cy = Math.round(node.y * 2);
       if (cy < 0 || cy >= H) continue;
       if (cy < topRow) topRow = cy;
       const leafAmount =
@@ -105,14 +106,20 @@ export function updateLightField(engine: TerrariumEngine): void {
         traits.leafDensity *
         (0.35 + plant.health * 0.65);
       if (leafAmount <= 0) continue;
-      const radius = Math.max(1, Math.min(6, Math.round(node.leafSize * 0.85)));
+      // Kernel radius in columns (double the tranche-7 cell radius);
+      // stamp covers 4 rows with weights 1,1,0.45,0.45. perCell
+      // halves via the doubled denominator, so the beam's total
+      // Beer-Lambert exponent through a leaf is unchanged.
+      const radius = Math.max(2, Math.min(12, Math.round(node.leafSize * 0.85) * 2));
       const perCell = (leafAmount * 0.055) / (radius * 2 + 1);
       for (let dx = -radius; dx <= radius; dx++) {
         const x = cx + dx;
         if (x < 0 || x >= W) continue;
-        const falloff = 1 - Math.abs(dx) / (radius + 1.6);
+        const falloff = 1 - Math.abs(dx) / (radius + 3.2);
         density[cy * W + x] += perCell * falloff;
-        if (cy + 1 < H) density[(cy + 1) * W + x] += perCell * falloff * 0.45;
+        if (cy + 1 < H) density[(cy + 1) * W + x] += perCell * falloff;
+        if (cy + 2 < H) density[(cy + 2) * W + x] += perCell * falloff * 0.45;
+        if (cy + 3 < H) density[(cy + 3) * W + x] += perCell * falloff * 0.45;
       }
     }
     plant.canopyHeight = Math.max(0, plant.baseY - plantTop);
@@ -126,10 +133,16 @@ export function updateLightField(engine: TerrariumEngine): void {
     field.fill(incoming, y * W, y * W + W);
   }
   // Fractional slant: beam arriving at (x, y) left (x - slant, y - 1).
+  // Sweep only to the deepest surface row: below ground the arriving
+  // light is the column's ground value (filled cheaply after), which
+  // is all the light view layer / probe ever read there.
+  let deepestSurface = 0;
+  for (let x = 0; x < W; x++) if (engine.surfaceY[x] > deepestSurface) deepestSurface = engine.surfaceY[x];
+  const sweepBottom = Math.min(H - 1, Math.max(sweepTop, deepestSurface));
   const shift = slant;
   const shiftWhole = Math.floor(shift);
   const shiftFrac = shift - shiftWhole;
-  for (let y = sweepTop; y < H; y++) {
+  for (let y = sweepTop; y <= sweepBottom; y++) {
     const rowBase = y * W;
     const aboveBase = (y - 1) * W;
     for (let x = 0; x < W; x++) {
@@ -145,7 +158,8 @@ export function updateLightField(engine: TerrariumEngine): void {
         // above's leaves is applied here, once.
         const aboveDensity =
           srcX >= 0 && srcX < W ? density[aboveBase + srcX] : 0;
-        arriving = (a * (1 - shiftFrac) + b * shiftFrac) * Math.exp(-EXTINCTION * aboveDensity);
+        const mixed = a * (1 - shiftFrac) + b * shiftFrac;
+        arriving = aboveDensity === 0 ? mixed : mixed * Math.exp(-EXTINCTION * aboveDensity);
       }
       field[rowBase + x] = arriving;
     }
@@ -163,6 +177,14 @@ export function updateLightField(engine: TerrariumEngine): void {
   }
   engine.avgGroundLight = groundSum / W;
   engine.incomingLightNow = incoming;
+  // Below-surface rows take their column's ground arriving light.
+  for (let y = sweepBottom + 1; y < H; y++) {
+    const rowBase = y * W;
+    for (let x = 0; x < W; x++) {
+      const sy = clamp(engine.surfaceY[x], 0, H - 1);
+      field[rowBase + x] = field[sy * W + x];
+    }
+  }
 
   // Per-plant intercepted light: leaf-area-weighted mean arriving light
   // at the plant's own leaves (absolute, ~0..1.12).
@@ -179,8 +201,8 @@ export function updateLightField(engine: TerrariumEngine): void {
         node.kind === 'mossStalk' ||
         node.kind === 'anubiasLeaf';
       if (!photosynthetic) continue;
-      const cx = clamp(Math.round(node.x), 0, W - 1);
-      const cy = clamp(Math.round(node.y), 0, H - 1);
+      const cx = clamp(Math.round(node.x * 2), 0, W - 1);
+      const cy = clamp(Math.round(node.y * 2), 0, H - 1);
       const w = node.hasLeaf ? node.leafGrowth * node.leafSize + 0.05 : node.length * 0.35 + 0.05;
       weighted += field[cy * W + cx] * w;
       weightSum += w;
@@ -188,7 +210,7 @@ export function updateLightField(engine: TerrariumEngine): void {
     const light =
       weightSum > 0
         ? weighted / weightSum
-        : field[clamp(Math.round(plant.baseY), 0, H - 1) * W + clamp(Math.round(plant.baseX), 0, W - 1)];
+        : field[engine.cellIndexAt(plant.baseX, plant.baseY)];
     plant.interceptedLight = light;
     if (i < engine.lightByPlant.length) engine.lightByPlant[i] = light;
   }

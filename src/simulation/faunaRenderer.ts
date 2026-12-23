@@ -2,6 +2,11 @@ import type { TerrariumEngine } from './engine';
 import { SCALE } from './scale';
 import { ViewLayer } from './types';
 
+/** Screen px per fauna body unit: exactly proportional to zoom scale. */
+export function faunaScale(sx: number): number {
+  return sx / 3.4;
+}
+
 export function renderEcosystemFauna(
   ctx: CanvasRenderingContext2D,
   engine: TerrariumEngine,
@@ -10,12 +15,14 @@ export function renderEcosystemFauna(
   layer: ViewLayer,
 ): void {
   const subAlpha = layer === 'mycelium' ? 0.55 : 0.94;
-  const s = Math.max(0.75, Math.min(2.2, sx / 3.4));
-  // Per-category body scales (see scale.ts). Minimums keep tiny fauna readable.
+  const s = faunaScale(sx);
+  // Per-category body scales (see scale.ts). Body size is constant in
+  // world units at every zoom: screen size scales exactly with sx.
   const sMammal = s * SCALE.mammal;
   const sBirdFrog = s * SCALE.birdFrog;
   const sArthropod = s * SCALE.arthropod;
   const sMollusk = s * SCALE.mollusk;
+  const sFlatworm = s * SCALE.flatworm;
   const sMicro = s * SCALE.microfauna;
 
   // 1. Wombat arched burrow silhouettes (dark earthen chambers)
@@ -59,7 +66,7 @@ export function renderEcosystemFauna(
     if (w.segments.length < 2) continue;
     const stageScale = w.stage === 'Juvenile' ? 0.68 : 1.0;
     // Minimum readable radius at default zoom despite the smaller worms.
-    const thick = Math.max(0.52, w.thickness * s * stageScale);
+    const thick = w.thickness * s * stageScale;
 
     // Dark burrow halo
     ctx.beginPath();
@@ -118,13 +125,13 @@ export function renderEcosystemFauna(
       else ctx.lineTo(seg.x * sx, seg.y * sy);
     }
     ctx.strokeStyle = `hsla(${f.hue}, 42%, 42%, ${subAlpha})`;
-    ctx.lineWidth = 3.2 * sMollusk;
+    ctx.lineWidth = 3.2 * sFlatworm;
     ctx.lineCap = 'round';
     ctx.stroke();
 
     // Dark dorsal hunting stripe
     ctx.strokeStyle = `rgba(38, 28, 18, ${0.85 * subAlpha})`;
-    ctx.lineWidth = 0.9 * sMollusk;
+    ctx.lineWidth = 0.9 * sFlatworm;
     ctx.stroke();
 
     // Unmistakable crescent hammerhead spade!
@@ -134,7 +141,7 @@ export function renderEcosystemFauna(
     ctx.rotate(f.angle);
     ctx.fillStyle = `hsla(${f.hue - 6}, 38%, 34%, ${subAlpha})`;
     ctx.beginPath();
-    ctx.ellipse(0.6 * sMollusk, 0, 1.5 * sMollusk, 3.6 * sMollusk, 0, 0, Math.PI * 2);
+    ctx.ellipse(0.6 * sFlatworm, 0, 1.5 * sFlatworm, 3.6 * sFlatworm, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -224,7 +231,7 @@ export function renderEcosystemFauna(
   ctx.fillStyle = 'rgba(228, 224, 206, 0.8)';
   for (const sp of engine.springtails) {
     ctx.beginPath();
-    ctx.ellipse(sp.x * sx, sp.y * sy - 1, Math.max(0.9, sp.size * 1.7), Math.max(0.55, sp.size * 1.0), 0, 0, Math.PI * 2);
+    ctx.ellipse(sp.x * sx, sp.y * sy - s * 0.3, sp.size * 1.7 * s, sp.size * 1.0 * s, 0, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();

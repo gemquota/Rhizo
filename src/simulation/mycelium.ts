@@ -30,7 +30,7 @@ export function createGenet(
   const h2 = hash2D(colonyId * 29.3, seedCode * 0.91 + 4.2);
   const h3 = hash2D(colonyId * 47.9, seedCode * 1.73 + 9.1);
   const h4 = hash2D(colonyId * 71.1, seedCode * 2.39 + 2.8);
-  const ci = engine.idx(clamp(Math.floor(x), 0, engine.width - 1), clamp(Math.floor(y), 0, engine.height - 1));
+  const ci = engine.cellIndexAt(x, y);
   // A spore carries only a small founding reserve; an established
   // colony (preset legacy / snapshot synthesis) starts richer.
   const endowment =
@@ -94,10 +94,10 @@ export const MAX_GENETS = 28;
  */
 export function spawnFungalSpore(engine: TerrariumEngine, gx: number, gy: number): FungalGenet | null {
   if (engine.genets.length >= MAX_GENETS) return null;
-  const x = clamp(gx, 6, engine.width - 7);
-  const sy = engine.surfaceY[Math.round(x)];
-  const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.height - 10);
-  if (!engine.isSolid(Math.floor(x), Math.floor(y))) return null;
+  const x = clamp(gx, 6, engine.worldWidth - 7);
+  const sy = engine.surfaceAt(x);
+  const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.worldHeight - 10);
+  if (!engine.isSolid(x, y)) return null;
   const colonyId = engine.nextColonyId++;
   return createGenet(engine, colonyId, x, y, 0, 'spore');
 }
@@ -128,8 +128,8 @@ function foundingHyphae(engine: TerrariumEngine, genet: FungalGenet, x: number, 
   const arms = 4 + (colonyId % 2);
   for (let k = 0; k < arms; k++) {
     const ang = (k / arms) * Math.PI * 2 + (engine.rng.fungi.next() - 0.5) * 0.35;
-    const nx = clamp(root.x + Math.cos(ang) * 2.2, 3, engine.width - 4);
-    const ny = clamp(root.y + Math.sin(ang) * 1.7, engine.surfaceY[Math.floor(nx)] + 1.2, engine.height - 6);
+    const nx = clamp(root.x + Math.cos(ang) * 2.2, 3, engine.worldWidth - 4);
+    const ny = clamp(root.y + Math.sin(ang) * 1.7, engine.surfaceAt(nx) + 1.2, engine.worldHeight - 6);
     addHyphaNode(engine, {
       id: engine.nextHyphaId++,
       x: nx,
@@ -169,9 +169,7 @@ export function updateSporeGermination(engine: TerrariumEngine, dt: number): voi
   for (const genet of engine.genets) {
     if (genet.stage === 'established') continue;
     genet.age += dt;
-    const gx = clamp(Math.floor(genet.sporeX), 0, engine.width - 1);
-    const gy = clamp(Math.floor(genet.sporeY), 0, engine.height - 1);
-    const ci = engine.idx(gx, gy);
+    const ci = engine.cellIndexAt(genet.sporeX, genet.sporeY);
     const moistureFit = clamp(1 - Math.abs(engine.moisture[ci] - genet.moistureOptimum) * 1.5, 0, 1);
     const organicFit = clamp(engine.organic[ci] / 0.45, 0, 1);
     let hostFit = 0.25;
@@ -195,13 +193,16 @@ export function updateSporeGermination(engine: TerrariumEngine, dt: number): voi
       genet.germination += dt * act * tempFit * (0.012 + suitability * 0.075);
       // Germ-tube foraging on local organic matter.
       const reserveRoom = Math.max(0, 0.9 - genet.reserveCarbon);
-      const consumed = Math.min(
-        engine.organic[ci] * 0.5,
-        reserveRoom / 0.68,
-        dt * 0.006 * act * (0.4 + genet.saprotrophy) * suitability,
+      const consumed = engine.takeFromBlock(
+        engine.organic,
+        ci,
+        Math.min(
+          engine.organic[ci] * 0.5,
+          reserveRoom / 0.68,
+          dt * 0.006 * act * (0.4 + genet.saprotrophy) * suitability,
+        ),
       );
       if (consumed > 0) {
-        engine.organic[ci] -= consumed;
         const assimilated = consumed * 0.68;
         genet.reserveCarbon += assimilated;
         genet.saprotrophicCarbon += assimilated;
@@ -233,10 +234,10 @@ export function updateSporeGermination(engine: TerrariumEngine, dt: number): voi
  * snapshot synthesis; presets/brush/spore-rain use spawnFungalSpore.
  */
 export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: number, initialSteps = 16): void {
-  const x = clamp(gx, 6, engine.width - 7);
-  const sy = engine.surfaceY[Math.round(x)];
-  const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.height - 10);
-  if (!engine.isSolid(Math.floor(x), Math.floor(y))) return;
+  const x = clamp(gx, 6, engine.worldWidth - 7);
+  const sy = engine.surfaceAt(x);
+  const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.worldHeight - 10);
+  if (!engine.isSolid(x, y)) return;
   const colonyId = engine.nextColonyId++;
   const genet = createGenet(engine, colonyId, x, y, initialSteps);
   foundingHyphae(engine, genet, x, y);
@@ -377,10 +378,7 @@ export function updateFungalEconomy(engine: TerrariumEngine, dt: number): void {
     c.y += h.y;
     c.n++;
     // Local hyphal vigour follows genet reserve health (renderer alpha).
-    const ci = engine.idx(
-      clamp(Math.floor(h.x), 0, engine.width - 1),
-      clamp(Math.floor(h.y), 0, engine.height - 1),
-    );
+    const ci = engine.cellIndexAt(h.x, h.y);
     const vigor = clamp(genet.reserveCarbon / (0.4 + Math.max(1, genet.nodeCount) * 0.0011), 0, 1.1);
     h.energy = clamp(0.22 + vigor * 0.68 + engine.organic[ci] * 0.14, 0.05, 1.2);
     // Main axes mature into cords/rhizomorphs: order-0 segments
@@ -430,10 +428,10 @@ export function updateFungalEconomy(engine: TerrariumEngine, dt: number): void {
             engine.nitrogen[ci] * 0.5,
             nitrogenExcess * 0.00016 * dt * act * (0.5 + genet.saprotrophy) * moistureFit,
           );
-          if (take > 0) {
-            engine.nitrogen[ci] -= take;
-            genet.nitrogenPool += take;
-            nitrogenUptake += take;
+          const taken = engine.takeFromBlock(engine.nitrogen, ci, take);
+          if (taken > 0) {
+            genet.nitrogenPool += taken;
+            nitrogenUptake += taken;
           }
         }
         const phosphorusRoom = Math.max(0, poolCap * PHOSPHORUS_SHARE * 1.6 - genet.phosphorusPool);
@@ -444,10 +442,10 @@ export function updateFungalEconomy(engine: TerrariumEngine, dt: number): void {
             engine.phosphorus[ci] * 0.5,
             phosphorusExcess * 0.0007 * dt * act * (0.5 + genet.saprotrophy) * moistureFit,
           );
-          if (take > 0) {
-            engine.phosphorus[ci] -= take;
-            genet.phosphorusPool += take;
-            phosphorusUptake += take;
+          const taken = engine.takeFromBlock(engine.phosphorus, ci, take);
+          if (taken > 0) {
+            genet.phosphorusPool += taken;
+            phosphorusUptake += taken;
           }
         }
         const waterRoom = Math.max(0, 0.3 + genet.nodeCount * 0.0007 - genet.waterPool);
@@ -458,10 +456,10 @@ export function updateFungalEconomy(engine: TerrariumEngine, dt: number): void {
             Math.max(0, engine.moisture[ci] - 0.42) * 0.5,
             waterExcess * 0.0005 * dt * act * moistureFit,
           );
-          if (take > 0) {
-            engine.moisture[ci] -= take;
-            genet.waterPool += take;
-            waterUptake += take;
+          const taken = engine.takeFromBlock(engine.moisture, ci, take, 0.42);
+          if (taken > 0) {
+            genet.waterPool += taken;
+            waterUptake += taken;
           }
         }
         // Direct enzymatic foraging on rich organic matter, supplementing
@@ -473,8 +471,9 @@ export function updateFungalEconomy(engine: TerrariumEngine, dt: number): void {
             engine.organic[ci] * 0.5,
             organicExcess * 0.0002 * dt * act * (0.4 + genet.saprotrophy) * moistureFit,
           );
-          if (consumed > 0) {
-            engine.organic[ci] -= consumed;
+          const consumedMass = engine.takeFromBlock(engine.organic, ci, consumed);
+          if (consumedMass > 0) {
+            const consumed = consumedMass;
             const assimilated = Math.min(reserveRoom, consumed * 0.68);
             genet.reserveCarbon += assimilated;
             genet.saprotrophicCarbon += assimilated;
@@ -782,33 +781,30 @@ export function pruneHyphae(engine: TerrariumEngine, genet: FungalGenet, budget:
   let phosphorusReturned = 0;
   let waterReturned = 0;
   for (const h of candidates) {
-    const ci = engine.idx(
-      clamp(Math.floor(h.x), 0, engine.width - 1),
-      clamp(Math.floor(h.y), 0, engine.height - 1),
-    );
+    const ci = engine.cellIndexAt(h.x, h.y);
     const structural = HYPHA_CARBON;
     const toSoil = structural * 0.55;
-    const overflow = engine.addToField(engine.organic, ci, toSoil);
+    const overflow = engine.addToBlock(engine.organic, ci, toSoil);
     carbonReturned += toSoil - overflow;
     carbonRespired += structural - toSoil + overflow;
     const nitrogenShare = (genet.nitrogenPool / nodesBefore) * 0.7;
     if (nitrogenShare > 0) {
       genet.nitrogenPool -= nitrogenShare;
-      const nOverflow = engine.addToField(engine.nitrogen, ci, nitrogenShare);
+      const nOverflow = engine.addToBlock(engine.nitrogen, ci, nitrogenShare);
       nitrogenReturned += nitrogenShare - nOverflow;
       if (nOverflow > 0) engine.recordFlux('nitrogen', 'clampOverflow', nOverflow, 'out');
     }
     const phosphorusShare = (genet.phosphorusPool / nodesBefore) * 0.7;
     if (phosphorusShare > 0) {
       genet.phosphorusPool -= phosphorusShare;
-      const pOverflow = engine.addToField(engine.phosphorus, ci, phosphorusShare);
+      const pOverflow = engine.addToBlock(engine.phosphorus, ci, phosphorusShare);
       phosphorusReturned += phosphorusShare - pOverflow;
       if (pOverflow > 0) engine.recordFlux('phosphorus', 'clampOverflow', pOverflow, 'out');
     }
     const waterShare = (genet.waterPool / nodesBefore) * 0.7;
     if (waterShare > 0) {
       genet.waterPool -= waterShare;
-      const wOverflow = engine.addToField(engine.moisture, ci, waterShare);
+      const wOverflow = engine.addToBlock(engine.moisture, ci, waterShare);
       waterReturned += waterShare - wOverflow;
       if (wOverflow > 0) engine.recordFlux('water', 'clampOverflow', wOverflow, 'out');
     }
@@ -854,7 +850,7 @@ export function updateMycelium(engine: TerrariumEngine, dt: number): void {
     engine.hyphaGhosts = engine.hyphaGhosts.filter((g) => g.expiresAt > engine.simTime);
   }
   updateSporeGermination(engine, dt);
-  // Tip extension advances in the model at a bounded speed (cells per
+  // Tip extension advances in the model at a bounded speed (world units per
   // sim-second), scaled by activity. Tranche-7 smoothness fix:
   // tranche 6 eased a 3.2-5.4-cell section over 0.9 sim-seconds in the
   // renderer while children spawned from the parent's final endpoint
@@ -896,9 +892,8 @@ export function updateMycelium(engine: TerrariumEngine, dt: number): void {
       continue;
     }
 
-    const gx = clamp(Math.floor(m.x), 0, engine.width - 1);
-    m.y = lerp(m.y, engine.surfaceY[gx], dt * 2.5);
-    const moist = engine.moisture[engine.idx(gx, Math.min(engine.height - 1, engine.surfaceY[gx]))];
+    m.y = lerp(m.y, engine.surfaceAt(m.x), dt * 2.5);
+    const moist = engine.moisture[engine.cellIndexAt(m.x, engine.surfaceAt(m.x))];
     const hostGenet = engine.genetById(m.colonyId);
     const starved = !hostGenet || hostGenet.starvation > 0.45 || hostGenet.nodeCount === 0;
     if (moist > 0.25 && !starved) m.maturity = Math.min(1, m.maturity + dt * 0.05 * act * fruitMul);
@@ -923,8 +918,8 @@ export function updateMycelium(engine: TerrariumEngine, dt: number): void {
     }
     if (m.age > 140 || m.maturity <= 0.02) {
       // The fruiting body's carbon returns to the soil surface cell.
-      const ci = engine.idx(gx, Math.min(engine.height - 1, engine.surfaceY[gx]));
-      const overflow = engine.addToField(engine.organic, ci, MUSHROOM_CARBON);
+      const ci = engine.cellIndexAt(m.x, engine.surfaceAt(m.x));
+      const overflow = engine.addToBlock(engine.organic, ci, MUSHROOM_CARBON);
       if (overflow > 0) engine.recordFlux('carbon', 'clampOverflow', overflow, 'out');
       engine.recordFlux('carbon', 'mushroomReturn', MUSHROOM_CARBON - overflow, 'internal');
       engine.mushrooms.splice(i, 1);
@@ -944,10 +939,10 @@ export function updateMycelium(engine: TerrariumEngine, dt: number): void {
     ) {
       return;
     }
-    const gx = clamp(Math.floor(sample.x), 3, engine.width - 4);
-    const sy = engine.surfaceY[gx];
-    if (engine.surfaceWater[gx] < 0.15 && sample.y - sy < 21 && sample.y - sy > 0.8) {
-      const idx = engine.idx(gx, sy);
+    const gx = clamp(Math.floor(sample.x), 3, engine.worldWidth - 4);
+    const sy = engine.surfaceAt(gx);
+    if (engine.surfaceWaterAt(gx) < 0.15 && sample.y - sy < 21 && sample.y - sy > 0.8) {
+      const idx = engine.cellIndexAt(gx, sy);
       if (engine.moisture[idx] > 0.3) {
         let crowded = false;
         for (const em of engine.mushrooms) {
@@ -1054,9 +1049,7 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
       continue;
     }
 
-    const gx = clamp(Math.floor(tip.x), 1, engine.width - 2);
-    const gy = clamp(Math.floor(tip.y), 1, engine.height - 2);
-    const ci = engine.idx(gx, gy);
+    const ci = engine.cellIndexAt(tip.x, tip.y);
     if (!fastInit && engine.moisture[ci] < 0.16) continue;
 
     let bestAngle = tip.angle + (engine.rng.fungi.next() - 0.5) * 0.85;
@@ -1067,13 +1060,13 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
       // meander instead of running long and straight.
       const cand = tip.angle + (engine.rng.fungi.next() - 0.5) * 1.5;
       const dist = 1.7 + engine.rng.fungi.next() * 1.1;
-      const tx = clamp(tip.x + Math.cos(cand) * dist, 2, engine.width - 3);
-      const ty = clamp(tip.y + Math.sin(cand) * dist, 2, engine.height - 4);
-      const ix = Math.floor(tx);
-      const iy = Math.floor(ty);
+      const tx = clamp(tip.x + Math.cos(cand) * dist, 2, engine.worldWidth - 3);
+      const ty = clamp(tip.y + Math.sin(cand) * dist, 2, engine.worldHeight - 4);
+      const ix = engine.colAt(tx);
+      const iy = engine.rowAt(ty);
       if (iy <= engine.surfaceY[ix] || engine.material[engine.idx(ix, iy)] === Material.Bedrock) continue;
       const ti = engine.idx(ix, iy);
-      const depthPen = Math.max(0, iy - engine.surfaceY[ix] - 28) * 0.06;
+      const depthPen = Math.max(0, (iy - engine.surfaceY[ix]) * 0.5 - 28) * 0.06;
       const owner = engine.myceliumOwnerField[ti];
       const territory =
         owner === genet.id
@@ -1111,13 +1104,13 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
     // segments in poor soil.
     const richness = clamp(engine.organic[ci] * 0.7 + engine.moisture[ci] * 0.3, 0, 1);
     const segLen = (1.25 + engine.rng.fungi.next() * 0.95) * (1.3 - richness * 0.5);
-    const nx = clamp(tip.x + Math.cos(bestAngle) * segLen, 2, engine.width - 3);
-    const ny = clamp(tip.y + Math.sin(bestAngle) * segLen, engine.surfaceY[Math.floor(nx)] + 0.9, engine.height - 4);
+    const nx = clamp(tip.x + Math.cos(bestAngle) * segLen, 2, engine.worldWidth - 3);
+    const ny = clamp(tip.y + Math.sin(bestAngle) * segLen, engine.surfaceAt(nx) + 0.9, engine.worldHeight - 4);
 
     // Boundary combat: growing into a rival's strong territory costs
     // both genets reserve; the weaker/less aggressive tip usually fails.
     if (!fastInit) {
-      const targetIdx = engine.idx(Math.floor(nx), Math.floor(ny));
+      const targetIdx = engine.cellIndexAt(nx, ny);
       const rivalId = engine.myceliumOwnerField[targetIdx];
       if (rivalId !== 0 && rivalId !== genet.id && engine.myceliumOwnerStrength[targetIdx] > 0.3) {
         const rival = genetMap.get(rivalId);
@@ -1223,9 +1216,9 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
       // Lateral branch at a characteristic 35-60 degree angle, finer
       // than the parent axis (order + 1, diameter taper).
       const bAng = bestAngle + (engine.rng.fungi.next() < 0.5 ? 1 : -1) * (0.62 + engine.rng.fungi.next() * 0.45);
-      const bx = clamp(tip.x + Math.cos(bAng) * (segLen * 0.88), 2, engine.width - 3);
-      const by = clamp(tip.y + Math.sin(bAng) * (segLen * 0.88), engine.surfaceY[Math.floor(bx)] + 0.9, engine.height - 4);
-      if (engine.material[engine.idx(Math.floor(bx), Math.floor(by))] !== Material.Bedrock) {
+      const bx = clamp(tip.x + Math.cos(bAng) * (segLen * 0.88), 2, engine.worldWidth - 3);
+      const by = clamp(tip.y + Math.sin(bAng) * (segLen * 0.88), engine.surfaceAt(bx) + 0.9, engine.worldHeight - 4);
+      if (engine.material[engine.cellIndexAt(bx, by)] !== Material.Bedrock) {
         addHyphaNode(engine, {
           id: engine.nextHyphaId++,
           x: bx,
@@ -1270,18 +1263,20 @@ export function updateMyceliumField(engine: TerrariumEngine): void {
   // overwhelming majority) skip the per-cell bounds checks; stamp
   // order and arithmetic are unchanged, so field/owner results are
   // bit-identical.
+  // Stamp offsets {-3,-1,1,3} world units = {-6,-2,2,6} cells: same
+  // physical footprint as tranche 7, sparse per-cell coverage.
   const offsets = [
-    -3 * W - 3, -3 * W - 1, -3 * W + 1, -3 * W + 3,
-    -W - 3, -W - 1, -W + 1, -W + 3,
-    W - 3, W - 1, W + 1, W + 3,
-    3 * W - 3, 3 * W - 1, 3 * W + 1, 3 * W + 3,
+    -6 * W - 6, -6 * W - 2, -6 * W + 2, -6 * W + 6,
+    -2 * W - 6, -2 * W - 2, -2 * W + 2, -2 * W + 6,
+    2 * W - 6, 2 * W - 2, 2 * W + 2, 2 * W + 6,
+    6 * W - 6, 6 * W - 2, 6 * W + 2, 6 * W + 6,
   ];
   for (const h of engine.hyphae) {
-    const cx = Math.floor(h.x);
-    const cy = Math.floor(h.y);
+    const cx = Math.floor(h.x * 2);
+    const cy = Math.floor(h.y * 2);
     const amount = h.dockedPlantId ? 0.55 : 0.36;
     const colonyId = h.colonyId;
-    if (cx >= 3 && cx < W - 3 && cy >= 3 && cy < H - 3) {
+    if (cx >= 6 && cx < W - 6 && cy >= 6 && cy < H - 6) {
       const base = cy * W + cx;
       for (let k = 0; k < 16; k++) {
         const idx = base + offsets[k];
@@ -1299,8 +1294,8 @@ export function updateMyceliumField(engine: TerrariumEngine): void {
       }
       continue;
     }
-    for (let dy = -3; dy <= 3; dy += 2) {
-      for (let dx = -3; dx <= 3; dx += 2) {
+    for (let dy = -6; dy <= 6; dy += 4) {
+      for (let dx = -6; dx <= 6; dx += 4) {
         const x = cx + dx;
         const y = cy + dy;
         if (x < 0 || x >= W || y < 0 || y >= H) continue;

@@ -63,19 +63,18 @@ test('same seed + preset + fixed steps produces the same world', () => {
 });
 
 test('golden trajectory fingerprints match the calibrated model', () => {
-  // Deliberately updated for tranche 7 (pH coupling, nitrogen/
-  // phosphorus split, real drainage, branching roots, finer hyphae,
-  // half-size worms/insects; previously e561f6d1 / ff55bbe6 from
-  // tranche 6): soil chemistry and structure intentionally change
-  // trajectories. Fingerprint now also mixes phosphorus and pH.
+  // Deliberately updated for tranche 8 (sim grid doubled to 640x680
+  // half-unit cells, root crown + deeper branching, quarter-size
+  // flatworms; previously 59ee6da4 / ae2189cd from tranche 7):
+  // resolution and structure intentionally change trajectories.
   // Any further change here means simulation outcomes moved, not just
   // speed: update only alongside an intentional behaviour change.
   const basin = new TerrariumEngine('basin', 'determinism-check');
   basin.advanceFixedSteps(600);
-  assert.equal(fingerprint(basin), '59ee6da4');
+  assert.equal(fingerprint(basin), 'd205d324');
   const oldgrowth = new TerrariumEngine('oldgrowth', 'determinism-check');
   oldgrowth.advanceFixedSteps(600);
-  assert.equal(fingerprint(oldgrowth), 'ae2189cd');
+  assert.equal(fingerprint(oldgrowth), '3f7f3e8b');
 });
 
 test('different seeds diverge', () => {
@@ -149,7 +148,8 @@ test('snapshot round-trips and restored worlds continue deterministically', () =
   original.params.rainfall = 63;
   original.advanceFixedSteps(240);
   const json = JSON.stringify(original.serializeSnapshot());
-  assert.ok(json.length < 3_000_000, `snapshot unexpectedly large: ${json.length} bytes`);
+  assert.ok(json.length < 8_000_000, // v4 fields are 640x680 (tranche 8)
+     `snapshot unexpectedly large: ${json.length} bytes`);
 
   const restoredA = new TerrariumEngine('empty', 'unrelated');
   const restoredB = new TerrariumEngine('barren', 'also-unrelated');
@@ -321,11 +321,11 @@ test('long runs keep invariants across presets', () => {
   }
 });
 
-test('snapshot v3 persists the ledger and v1 snapshots migrate', () => {
+test('snapshot v4 persists the ledger and v1 snapshots migrate', () => {
   const original = new TerrariumEngine('terrace', 'ledger-snapshot');
   original.advanceFixedSteps(600);
   const snapshot = original.serializeSnapshot();
-  assert.equal(snapshot.version, 3);
+  assert.equal(snapshot.version, 4);
   assert.ok(snapshot.ledger);
 
   const restored = new TerrariumEngine('empty', 'unrelated');
@@ -451,17 +451,18 @@ test('flat fertile flooding preset: flat thin rich soil, all trees, flood cycle'
   const surfaces = [...engine.surfaceY];
   assert.equal(Math.max(...surfaces) - Math.min(...surfaces), 0, 'surface is dead flat');
 
-  // Thin rich layer: 1 litter + 6 loam cells over sand/clay/bedrock.
+  // Thin rich layer: 1 unit litter + 6 units loam (2 + 12 half-unit
+  // rows since tranche 8) over sand/clay/bedrock.
   const layers = new Map<Material, number>();
   for (let y = 0; y < engine.height; y++) {
     const mat = engine.material[engine.idx(160, y)] as Material;
     if (mat !== Material.Air) layers.set(mat, (layers.get(mat) ?? 0) + 1);
   }
-  assert.equal(layers.get(Material.Litter), 1);
-  assert.equal(layers.get(Material.Loam), 6, 'rich loam layer is thin');
+  assert.equal(layers.get(Material.Litter), 2);
+  assert.equal(layers.get(Material.Loam), 12, 'rich loam layer is thin');
   assert.ok((layers.get(Material.Clay) ?? 0) > (layers.get(Material.Loam) ?? 0));
-  const loam = engine.idx(160, engine.surfaceY[160] + 1);
-  const clay = engine.idx(160, engine.surfaceY[160] + 20);
+  const loam = engine.idx(320, engine.surfaceY[320] + 2);
+  const clay = engine.idx(320, engine.surfaceY[320] + 40);
   assert.ok(engine.organic[loam] > 0.85 && engine.nitrogen[loam] + engine.phosphorus[loam] > 0.75, 'topsoil is fertile');
   assert.ok(engine.organic[loam] > engine.organic[clay] * 4, 'fertility concentrated in thin layer');
   assert.ok(engine.moisture[loam] > 0.7, 'topsoil starts moist');

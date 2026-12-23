@@ -7,6 +7,7 @@
  */
 import type { TerrariumEngine } from './engine';
 import { Mushroom, PlantNode, Plant } from './types';
+import { TREE_MORPHOLOGY, barkColor } from './morphology';
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -192,18 +193,16 @@ export function drawPlant(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
       ctx.lineTo(wp.x2 * sx, wp.y2 * sy);
     }
 
-    if (p.species === 'birch' || p.species === 'aspen') {
-      ctx.strokeStyle = n.kind === 'stem' ? `hsl(40, 10%, ${80 - n.depthFactor * 10}%)` : `hsl(32, 12%, 58%)`;
-      ctx.lineWidth = Math.max(0.85, n.thickness * 1.25 * (sx / 3));
-    } else if (p.species === 'oak') {
-      ctx.strokeStyle = `hsl(26, 22%, ${22 + n.depthFactor * 10}%)`;
-      ctx.lineWidth = Math.max(0.95, n.thickness * 1.35 * (sx / 3));
-    } else if (p.species === 'pine') {
-      ctx.strokeStyle = `hsl(20, 28%, ${24 + n.depthFactor * 10}%)`;
-      ctx.lineWidth = Math.max(0.9, n.thickness * 1.2 * (sx / 3));
-    } else if (p.species === 'willow') {
-      ctx.strokeStyle = n.kind === 'weeping' ? `hsla(${p.foliageHue - 10}, 30%, 34%, 0.78)` : `hsl(28, 18%, ${28 + n.depthFactor * 10}%)`;
-      ctx.lineWidth = Math.max(0.8, n.thickness * 1.15 * (sx / 3));
+    if (isTree) {
+      // Bark lifecycle: green seedling -> light sapling -> adult,
+      // base oldest/darkest, tip greenest (morphology.barkColor).
+      const buriedSeg = (wp.y1 + wp.y2) * 0.5 > engine.surfaceAt(p.baseX) + 0.3;
+      ctx.strokeStyle = buriedSeg
+        ? 'hsl(48, 26%, 62%)' // pale buried stem, continuous crown->tip
+        : p.species === 'willow' && n.kind === 'weeping'
+          ? `hsla(${p.foliageHue - 10}, 30%, 34%, 0.78)`
+          : barkColor(p, n.depthFactor);
+      ctx.lineWidth = Math.max(0.85, n.thickness * (p.species === 'oak' ? 1.35 : 1.2) * (sx / 3));
     } else {
       ctx.strokeStyle = `hsl(${p.foliageHue - 8}, 30%, 34%)`;
       ctx.lineWidth = Math.max(0.9, n.thickness * 1.25 * (sx / 3));
@@ -211,7 +210,7 @@ export function drawPlant(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
     ctx.stroke();
 
     // Iconic birch/aspen horizontal dark bark lenticels!
-    if ((p.species === 'birch' || p.species === 'aspen') && n.kind === 'stem' && n.length > 3.5) {
+    if ((p.species === 'birch' || p.species === 'aspen') && n.kind === 'stem' && n.length > 3.5 && p.maturity > 0.25) {
       ctx.strokeStyle = 'rgba(42, 38, 34, 0.55)';
       ctx.lineWidth = 1.0;
       const bx = lerp(wp.x1, wp.x2, 0.45) * sx;
@@ -249,7 +248,8 @@ export function drawPlant(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
         const sz = n.leafSize * n.leafGrowth * (sx * 0.48);
         drawLeafShape(ctx, lx, ly, Math.PI * 0.5 + (k % 2 === 0 ? 0.45 : -0.45), sz * 1.85, sz * 0.36, `hsla(${p.foliageHue + leafHueShift}, 40%, ${36 + k * 2}%, 0.88)`);
       }
-    } else if (p.species === 'oak' || p.species === 'birch' || p.species === 'aspen') {
+    } else if (p.species === 'oak' || p.species === 'birch' || p.species === 'aspen' || p.species === 'willow') {
+      const shape = TREE_MORPHOLOGY[p.species]?.leafShape;
       const count = p.species === 'oak' ? 4 : 3;
       for (let k = 0; k < count; k++) {
         const t = (k + 0.4) / count;
@@ -258,7 +258,34 @@ export function drawPlant(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
         const ang = wp.angle + (k % 2 === 0 ? 1 : -1) * (0.65 + k * 0.2);
         const sz = n.leafSize * n.leafGrowth * (sx * 0.44);
         const lit = (p.species === 'birch' || p.species === 'aspen' ? 46 : 30) + k * 4;
-        drawLeafShape(ctx, lx, ly, ang, sz * 1.4, sz * 0.72, `hsla(${p.foliageHue + leafHueShift + (k - 1) * 6}, 42%, ${lit}%, 0.9)`);
+        const col = `hsla(${p.foliageHue + leafHueShift + (k - 1) * 6}, 42%, ${lit}%, 0.9)`;
+        if (shape === 'lobed') {
+          // Oak: overlapping lobes along the leaf axis.
+          for (let lobe = 0; lobe < 3; lobe++) {
+            const d = sz * (0.35 + lobe * 0.42);
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(lx + Math.cos(ang) * d, ly + Math.sin(ang) * d, Math.max(0.7, sz * (0.42 - lobe * 0.07)), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (shape === 'round') {
+          // Aspen: round blade on a long petiole.
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 0.7;
+          ctx.beginPath();
+          ctx.moveTo(lx, ly);
+          ctx.lineTo(lx + Math.cos(ang) * sz * 0.7, ly + Math.sin(ang) * sz * 0.7);
+          ctx.stroke();
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(lx + Math.cos(ang) * sz * 1.15, ly + Math.sin(ang) * sz * 1.15, Math.max(0.7, sz * 0.55), 0, Math.PI * 2);
+          ctx.fill();
+        } else if (shape === 'triangular') {
+          drawLeafShape(ctx, lx, ly, ang, sz * 1.25, sz * 0.95, col);
+        } else {
+          // Willow lanceolate.
+          drawLeafShape(ctx, lx, ly, ang, sz * 1.9, sz * 0.34, col);
+        }
       }
     } else if (p.species === 'shrub' || p.species === 'bush') {
       for (let k = 0; k < 3; k++) {
@@ -331,10 +358,10 @@ export function drawLily(ctx: CanvasRenderingContext2D, engine: TerrariumEngine,
     if (n.depth === 0) continue;
     const bx = p.baseX * sx;
     const by = p.baseY * sy;
-    const targetCol = clamp(Math.floor(p.baseX + Math.cos(n.angle) * n.length), 0, engine.width - 1);
-    const ripple = Math.sin(engine.simTime * 2.8 + targetCol * 0.35) * 0.14;
-    const waterY = (engine.surfaceY[targetCol] - Math.max(1, engine.surfaceWater[targetCol]) + ripple) * sy;
-    const padX = targetCol * sx;
+    const targetX = clamp(p.baseX + Math.cos(n.angle) * n.length, 0, engine.worldWidth - 1);
+    const ripple = Math.sin(engine.simTime * 2.8 + targetX * 0.35) * 0.14;
+    const waterY = (engine.surfaceAt(targetX) - Math.max(1, engine.surfaceWaterAt(targetX)) + ripple) * sy;
+    const padX = targetX * sx;
 
     // Flexible submerged petiole stem reaching meniscus
     ctx.strokeStyle = '#47704c';

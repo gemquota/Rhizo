@@ -106,14 +106,17 @@ export function smoothedSurfaceHeight(surfaceY: ArrayLike<number>, x: number): n
   const centre = surfaceY[cx];
   let weightSum = 1;
   let valueSum = centre;
-  for (let d = -2; d <= 2; d++) {
+  // Radius 4 columns = 2 world units (tranche 8 half-unit columns);
+  // diff converted from rows to world units for the cliff falloff.
+  for (let d = -4; d <= 4; d++) {
     if (d === 0) continue;
     const nx = cx + d;
     if (nx < 0 || nx >= n) continue;
-    const diff = Math.abs(surfaceY[nx] - centre);
-    // Base falloff by distance, collapsed by cliff height: a 1-cell
-    // step still smooths, a 6+ cell cliff essentially does not.
-    const w = (Math.abs(d) === 1 ? 0.55 : 0.22) / (1 + diff * diff * 0.55);
+    const diff = Math.abs(surfaceY[nx] - centre) * 0.5;
+    // Base falloff by distance, collapsed by cliff height: a 1-unit
+    // step still smooths, a 6+ unit cliff essentially does not.
+    const ad = Math.abs(d);
+    const w = (ad === 1 ? 0.55 : ad === 2 ? 0.4 : ad === 3 ? 0.3 : 0.22) / (1 + diff * diff * 0.55);
     weightSum += w;
     valueSum += surfaceY[nx] * w;
   }

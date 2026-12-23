@@ -84,7 +84,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 };
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0, burial: 0 };
     } else {
       if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
       if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
@@ -134,11 +134,17 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
   engine.nextFaunaId = 1;
   engine.soilDirty = true;
 
+  // Terrain profile is authored in world units (H = world height,
+  // wx = world x of the column) exactly as on the 320x340 grid, then
+  // converted to grid rows (x2) for the layer fills. Same physical
+  // terrain shape and layer thicknesses, sampled at half-unit columns.
   const W = engine.width;
-  const H = engine.height;
+  const H = engine.worldHeight;
+  const HR = engine.height;
 
   for (let x = 0; x < W; x++) {
-    const nx = x / W;
+    const wx = x * 0.5;
+    const nx = wx / engine.worldWidth;
     let bedTop = H - 20;
     let clayTop = H - 40;
     let sandTop = H - 52;
@@ -157,28 +163,28 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       const pond = Math.exp(-Math.pow((nx - 0.52) / 0.14, 2)) * 44;
       const leftHill = Math.exp(-Math.pow((nx - 0.16) / 0.18, 2)) * 28;
       const rightKnoll = Math.exp(-Math.pow((nx - 0.84) / 0.16, 2)) * 22;
-      const und = (valueNoise1D(x * 0.045, 3.1) - 0.5) * 9.5;
-      const fine = (valueNoise1D(x * 0.14, 9.4) - 0.5) * 3.0;
+      const und = (valueNoise1D(wx * 0.045, 3.1) - 0.5) * 9.5;
+      const fine = (valueNoise1D(wx * 0.14, 9.4) - 0.5) * 3.0;
       bedTop = Math.round(H - 36 + pond * 0.35 - leftHill * 0.3 + und * 0.45);
       clayTop = Math.round(H - 86 + pond * 0.72 - leftHill * 0.65 - rightKnoll * 0.55 + und);
-      sandTop = Math.round(clayTop - (14 + valueNoise1D(x * 0.08, 17.2) * 10));
+      sandTop = Math.round(clayTop - (14 + valueNoise1D(wx * 0.08, 17.2) * 10));
       loamTop = Math.round(sandTop - (16 + (nx > 0.1 && nx < 0.9 ? 8 : 3) - (pond > 18 ? 6 : 0) + fine));
-      litterDepth = pond < 14 && hash2D(x, 42) > 0.25 ? (hash2D(x, 43) > 0.55 ? 2 : 1) : 0;
+      litterDepth = pond < 14 && hash2D(Math.floor(wx), 42) > 0.25 ? (hash2D(Math.floor(wx), 43) > 0.55 ? 2 : 1) : 0;
     } else if (preset === 'terrace') {
       const step =
         nx < 0.2 ? -42 : nx < 0.38 ? -22 : nx < 0.58 ? -2 : nx < 0.76 ? 16 : 32;
-      const und = (valueNoise1D(x * 0.07, 5.7) - 0.5) * 4.2;
+      const und = (valueNoise1D(wx * 0.07, 5.7) - 0.5) * 4.2;
       bedTop = Math.round(H - 38 + step * 0.38 + und * 0.4);
       clayTop = Math.round(H - 92 + step + und);
-      sandTop = Math.round(clayTop - 16 - valueNoise1D(x * 0.09, 11) * 7);
+      sandTop = Math.round(clayTop - 16 - valueNoise1D(wx * 0.09, 11) * 7);
       loamTop = Math.round(sandTop - (nx > 0.15 && nx < 0.85 ? 11 : 4.5));
-      litterDepth = hash2D(x, 49) > 0.35 ? 1 : 0;
+      litterDepth = hash2D(Math.floor(wx), 49) > 0.35 ? 1 : 0;
     } else if (preset === 'barren') {
       const ridge = Math.sin(nx * Math.PI * 2.2 + 0.4) * 24;
-      const und = (valueNoise1D(x * 0.06, 21.3) - 0.5) * 14;
+      const und = (valueNoise1D(wx * 0.06, 21.3) - 0.5) * 14;
       bedTop = Math.round(H - 72 + ridge + und);
-      clayTop = bedTop - Math.round(valueNoise1D(x * 0.12, 4.1) > 0.62 ? 6 : 0);
-      sandTop = clayTop - Math.round(valueNoise1D(x * 0.1, 13.7) > 0.7 ? 5 : 0);
+      clayTop = bedTop - Math.round(valueNoise1D(wx * 0.12, 4.1) > 0.62 ? 6 : 0);
+      sandTop = clayTop - Math.round(valueNoise1D(wx * 0.1, 13.7) > 0.7 ? 5 : 0);
       loamTop = sandTop;
       litterDepth = 0;
     } else if (preset === 'floodplain') {
@@ -195,20 +201,26 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       // oldgrowth: soaring deep-humus woodland + serene deep forest pond
       const pond = Math.exp(-Math.pow((nx - 0.62) / 0.12, 2)) * 34;
       const hill = Math.sin(nx * Math.PI * 1.65 + 0.3) * 18;
-      const und = (valueNoise1D(x * 0.055, 7.9) - 0.5) * 7.2;
+      const und = (valueNoise1D(wx * 0.055, 7.9) - 0.5) * 7.2;
       bedTop = Math.round(H - 34 + hill * 0.3 + pond * 0.3);
       clayTop = Math.round(H - 78 + hill * 0.6 + pond * 0.65 + und * 0.5);
       sandTop = Math.round(clayTop - 18);
-      loamTop = Math.round(sandTop - (28 + valueNoise1D(x * 0.11, 15.2) * 10 - (pond > 12 ? 9 : 0)));
-      litterDepth = pond < 12 && hash2D(x, 81) > 0.1 ? (hash2D(x, 88) > 0.4 ? 2 : 1) : 0;
+      loamTop = Math.round(sandTop - (28 + valueNoise1D(wx * 0.11, 15.2) * 10 - (pond > 12 ? 9 : 0)));
+      litterDepth = pond < 12 && hash2D(Math.floor(wx), 81) > 0.1 ? (hash2D(Math.floor(wx), 88) > 0.4 ? 2 : 1) : 0;
     }
 
     bedTop = clamp(bedTop, H - 108, H - 12);
     clayTop = clamp(clayTop, Math.floor(H * 0.36), bedTop);
     sandTop = clamp(sandTop, Math.floor(H * 0.32), clayTop);
     loamTop = clamp(loamTop, Math.floor(H * 0.28), sandTop);
+    // World units -> grid rows.
+    bedTop = Math.round(bedTop * 2);
+    clayTop = Math.round(clayTop * 2);
+    sandTop = Math.round(sandTop * 2);
+    loamTop = Math.round(loamTop * 2);
+    litterDepth = litterDepth * 2;
 
-    for (let y = bedTop; y < H; y++) {
+    for (let y = bedTop; y < HR; y++) {
       const i = engine.idx(x, y);
       engine.material[i] = Material.Bedrock;
       engine.compaction[i] = 0.96;
@@ -217,7 +229,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.phosphorus[i] = 0.06; // apatite-bearing bedrock: P source
       engine.phField[i] = 7.4;
       engine.oxygenField[i] = 0.05;
-      engine.strataLayer[i] = 0.1 + (H - y) * 0.008;
+      engine.strataLayer[i] = 0.1 + (HR - y) * 0.5 * 0.008;
     }
     for (let y = clayTop; y < bedTop; y++) {
       const i = engine.idx(x, y);
@@ -228,9 +240,9 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.nitrogen[i] = (preset === 'floodplain' ? 0.34 : 0.3) * NITROGEN_SHARE;
       engine.phosphorus[i] = (preset === 'floodplain' ? 0.34 : 0.3) * PHOSPHORUS_SHARE;
       engine.organic[i] = preset === 'floodplain' ? 0.1 : 0.08;
-      engine.phField[i] = 6.9 + Math.sin(x * 0.05) * 0.25;
+      engine.phField[i] = 6.9 + Math.sin(wx * 0.05) * 0.25;
       engine.oxygenField[i] = preset === 'floodplain' ? lerp(0.38, 0.12, clayDepth) : lerp(0.45, 0.14, clayDepth);
-      engine.strataLayer[i] = 0.3 + Math.sin(y * 0.35 + x * 0.025) * 0.08;
+      engine.strataLayer[i] = 0.3 + Math.sin(y * 0.5 * 0.35 + wx * 0.025) * 0.08;
     }
     for (let y = sandTop; y < clayTop; y++) {
       const i = engine.idx(x, y);
@@ -240,9 +252,9 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.nitrogen[i] = (preset === 'floodplain' ? 0.3 : 0.26) * NITROGEN_SHARE;
       engine.phosphorus[i] = (preset === 'floodplain' ? 0.3 : 0.26) * PHOSPHORUS_SHARE;
       engine.organic[i] = preset === 'floodplain' ? 0.16 : 0.12;
-      engine.phField[i] = 6.6 + Math.cos(x * 0.06) * 0.2;
+      engine.phField[i] = 6.6 + Math.cos(wx * 0.06) * 0.2;
       engine.oxygenField[i] = preset === 'floodplain' ? 0.55 : 0.72;
-      engine.strataLayer[i] = 0.56 + Math.cos(y * 0.45 - x * 0.02) * 0.06;
+      engine.strataLayer[i] = 0.56 + Math.cos(y * 0.5 * 0.45 - wx * 0.02) * 0.06;
     }
     for (let y = loamTop; y < sandTop; y++) {
       const i = engine.idx(x, y);
@@ -293,19 +305,20 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
   } else if (preset === 'basin') {
     // Fill the central basin into a lush deep pond scaled to vertical world height
     const waterLevel = Math.round(H * 0.66);
-    for (let x = 90; x < 238; x++) {
-      if (engine.surfaceY[x] > waterLevel) {
-        engine.surfaceWater[x] = engine.surfaceY[x] - waterLevel;
+    for (let x = 180; x < 476; x++) {
+      const surface = engine.surfaceY[x] * 0.5; // x is a grid column here
+      if (surface > waterLevel) {
+        engine.surfaceWater[x] = surface - waterLevel;
       }
     }
 
     // Fungal spores on both banks and under the pond margin: networks
     // germinate and grow alongside the seedlings, never pre-built.
-    engine.spawnFungalSpore(36, engine.surfaceY[36] + 7);
-    engine.spawnFungalSpore(82, engine.surfaceY[82] + 8);
-    engine.spawnFungalSpore(152, engine.surfaceY[152] + 10);
-    engine.spawnFungalSpore(224, engine.surfaceY[224] + 8);
-    engine.spawnFungalSpore(282, engine.surfaceY[282] + 7);
+    engine.spawnFungalSpore(36, engine.surfaceAt(36) + 7);
+    engine.spawnFungalSpore(82, engine.surfaceAt(82) + 8);
+    engine.spawnFungalSpore(152, engine.surfaceAt(152) + 10);
+    engine.spawnFungalSpore(224, engine.surfaceAt(224) + 8);
+    engine.spawnFungalSpore(282, engine.surfaceAt(282) + 7);
 
     // Diverse trees across the panorama with 4 distinct branching morphologies!
     engine.spawnPlant(28, 'pine', seedlingGrowth(0.72), 1.18);
@@ -357,21 +370,21 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     // networks once genets hold a reserve surplus.
 
     // Rich multi-trophic fauna
-    engine.spawnWormSpecies(34, engine.surfaceY[34] + 12, 'nightcrawler', 'Clitellate');
-    engine.spawnWormSpecies(68, engine.surfaceY[68] + 14, 'nightcrawler', 'Clitellate');
-    engine.spawnWormSpecies(96, engine.surfaceY[96] + 10, 'nightcrawler', 'Adult');
-    engine.spawnWormSpecies(218, engine.surfaceY[218] + 12, 'nightcrawler', 'Clitellate');
-    engine.spawnWormSpecies(128, engine.surfaceY[128] + 5, 'red_wiggler', 'Clitellate');
-    engine.spawnWormSpecies(254, engine.surfaceY[254] + 5, 'red_wiggler', 'Adult');
-    engine.spawnWormSpecies(286, engine.surfaceY[286] + 5, 'red_wiggler', 'Clitellate');
-    engine.spawnWormSpecies(44, engine.surfaceY[44] + 4, 'pot_worm', 'Adult');
-    engine.spawnWormSpecies(80, engine.surfaceY[80] + 3, 'pot_worm', 'Clitellate');
-    engine.spawnWormSpecies(232, engine.surfaceY[232] + 3, 'pot_worm', 'Adult');
-    engine.wormCocoons.push({ id: engine.nextFaunaId++, x: 71, y: engine.surfaceY[71] + 8, species: 'nightcrawler', incubation: 4, duration: 24 });
-    engine.wormCocoons.push({ id: engine.nextFaunaId++, x: 256, y: engine.surfaceY[256] + 6, species: 'red_wiggler', incubation: 7, duration: 18 });
+    engine.spawnWormSpecies(34, engine.surfaceAt(34) + 12, 'nightcrawler', 'Clitellate');
+    engine.spawnWormSpecies(68, engine.surfaceAt(68) + 14, 'nightcrawler', 'Clitellate');
+    engine.spawnWormSpecies(96, engine.surfaceAt(96) + 10, 'nightcrawler', 'Adult');
+    engine.spawnWormSpecies(218, engine.surfaceAt(218) + 12, 'nightcrawler', 'Clitellate');
+    engine.spawnWormSpecies(128, engine.surfaceAt(128) + 5, 'red_wiggler', 'Clitellate');
+    engine.spawnWormSpecies(254, engine.surfaceAt(254) + 5, 'red_wiggler', 'Adult');
+    engine.spawnWormSpecies(286, engine.surfaceAt(286) + 5, 'red_wiggler', 'Clitellate');
+    engine.spawnWormSpecies(44, engine.surfaceAt(44) + 4, 'pot_worm', 'Adult');
+    engine.spawnWormSpecies(80, engine.surfaceAt(80) + 3, 'pot_worm', 'Clitellate');
+    engine.spawnWormSpecies(232, engine.surfaceAt(232) + 3, 'pot_worm', 'Adult');
+    engine.wormCocoons.push({ id: engine.nextFaunaId++, x: 71, y: engine.surfaceAt(71) + 8, species: 'nightcrawler', incubation: 4, duration: 24 });
+    engine.wormCocoons.push({ id: engine.nextFaunaId++, x: 256, y: engine.surfaceAt(256) + 6, species: 'red_wiggler', incubation: 7, duration: 18 });
 
     // Rare predatory hammerhead flatworm
-    engine.spawnFlatworm(242, engine.surfaceY[242] + 9);
+    engine.spawnFlatworm(242, engine.surfaceAt(242) + 9);
 
     for (let i = 0; i < 34; i++) engine.spawnSpringtail(18 + engine.rng.ecology.next() * 280);
     engine.spawnSnail(80);
@@ -382,25 +395,25 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     engine.spawnSlug(238);
 
     // Arthropods & natural invertebrate predators
-    for (const x of [48, 88, 226, 272]) engine.spawnArthropod(x, engine.surfaceY[x], 'cockroach');
-    for (const x of [36, 76, 108, 246, 282]) engine.spawnArthropod(x, engine.surfaceY[x], 'woodlouse');
+    for (const x of [48, 88, 226, 272]) engine.spawnArthropod(x, engine.surfaceAt(x), 'cockroach');
+    for (const x of [36, 76, 108, 246, 282]) engine.spawnArthropod(x, engine.surfaceAt(x), 'woodlouse');
     for (let t = 0; t < 10; t++) {
       const tx = t < 5 ? 62 + t * 2.5 : 262 + (t - 5) * 2.5;
-      engine.spawnArthropod(tx, engine.surfaceY[Math.floor(tx)] + 9 + (t % 3) * 2, 'termite');
+      engine.spawnArthropod(tx, engine.surfaceAt(tx) + 9 + (t % 3) * 2, 'termite');
     }
-    for (const x of [52, 114, 234, 290]) engine.spawnArthropod(x, engine.surfaceY[x], 'millipede');
-    engine.spawnArthropod(72, engine.surfaceY[72], 'centipede');
-    engine.spawnArthropod(258, engine.surfaceY[258], 'centipede');
-    engine.spawnArthropod(102, engine.surfaceY[102], 'ground_beetle');
-    engine.spawnArthropod(216, engine.surfaceY[216], 'ground_beetle');
-    engine.spawnArthropod(40, engine.surfaceY[40], 'spider');
-    engine.spawnArthropod(276, engine.surfaceY[276], 'spider');
+    for (const x of [52, 114, 234, 290]) engine.spawnArthropod(x, engine.surfaceAt(x), 'millipede');
+    engine.spawnArthropod(72, engine.surfaceAt(72), 'centipede');
+    engine.spawnArthropod(258, engine.surfaceAt(258), 'centipede');
+    engine.spawnArthropod(102, engine.surfaceAt(102), 'ground_beetle');
+    engine.spawnArthropod(216, engine.surfaceAt(216), 'ground_beetle');
+    engine.spawnArthropod(40, engine.surfaceAt(40), 'spider');
+    engine.spawnArthropod(276, engine.surfaceAt(276), 'spider');
 
     // Burrowing mammals & vertebrate predators
-    engine.spawnMammal(82, engine.surfaceY[82] + 13, 'mole');
-    engine.spawnMammal(248, engine.surfaceY[248] + 12, 'mole');
-    engine.spawnMammal(38, engine.surfaceY[38], 'wombat');
-    engine.spawnMammal(278, engine.surfaceY[278], 'quoll');
+    engine.spawnMammal(82, engine.surfaceAt(82) + 13, 'mole');
+    engine.spawnMammal(248, engine.surfaceAt(248) + 12, 'mole');
+    engine.spawnMammal(38, engine.surfaceAt(38), 'wombat');
+    engine.spawnMammal(278, engine.surfaceAt(278), 'quoll');
     engine.spawnFrog(134);
     engine.spawnFrog(196);
     engine.spawnRobin(64, 54);
@@ -415,9 +428,9 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
 
     seedStarterRain(engine, 180);
   } else if (preset === 'terrace') {
-    engine.spawnFungalSpore(76, engine.surfaceY[76] + 7);
-    engine.spawnFungalSpore(158, engine.surfaceY[158] + 8);
-    engine.spawnFungalSpore(242, engine.surfaceY[242] + 8);
+    engine.spawnFungalSpore(76, engine.surfaceAt(76) + 7);
+    engine.spawnFungalSpore(158, engine.surfaceAt(158) + 8);
+    engine.spawnFungalSpore(242, engine.surfaceAt(242) + 8);
     engine.spawnPlant(38, 'pine', seedlingGrowth(0.56), 1.0);
     engine.spawnPlant(92, 'birch', seedlingGrowth(0.6), 1.02);
     engine.spawnPlant(164, 'oak', seedlingGrowth(0.54), 1.08);
@@ -432,30 +445,31 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     for (const mx of [62, 118, 184, 240]) {
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.85), 1.0);
     }
-    engine.spawnWormSpecies(82, engine.surfaceY[82] + 9, 'nightcrawler', 'Clitellate');
-    engine.spawnWormSpecies(166, engine.surfaceY[166] + 6, 'red_wiggler', 'Clitellate');
-    engine.spawnWormSpecies(244, engine.surfaceY[244] + 4, 'pot_worm', 'Adult');
+    engine.spawnWormSpecies(82, engine.surfaceAt(82) + 9, 'nightcrawler', 'Clitellate');
+    engine.spawnWormSpecies(166, engine.surfaceAt(166) + 6, 'red_wiggler', 'Clitellate');
+    engine.spawnWormSpecies(244, engine.surfaceAt(244) + 4, 'pot_worm', 'Adult');
     for (let i = 0; i < 20; i++) engine.spawnSpringtail(30 + engine.rng.ecology.next() * 250);
     engine.spawnSlug(148);
     engine.spawnSnail(190);
-    engine.spawnArthropod(72, engine.surfaceY[72], 'cockroach');
-    engine.spawnArthropod(152, engine.surfaceY[152], 'woodlouse');
-    engine.spawnArthropod(218, engine.surfaceY[218], 'millipede');
-    engine.spawnArthropod(160, engine.surfaceY[160], 'centipede');
-    engine.spawnArthropod(198, engine.surfaceY[198], 'ground_beetle');
-    for (let t = 0; t < 5; t++) engine.spawnArthropod(232 + t * 2, engine.surfaceY[232] + 8, 'termite');
-    engine.spawnMammal(92, engine.surfaceY[92] + 12, 'mole');
+    engine.spawnArthropod(72, engine.surfaceAt(72), 'cockroach');
+    engine.spawnArthropod(152, engine.surfaceAt(152), 'woodlouse');
+    engine.spawnArthropod(218, engine.surfaceAt(218), 'millipede');
+    engine.spawnArthropod(160, engine.surfaceAt(160), 'centipede');
+    engine.spawnArthropod(198, engine.surfaceAt(198), 'ground_beetle');
+    for (let t = 0; t < 5; t++) engine.spawnArthropod(232 + t * 2, engine.surfaceAt(232) + 8, 'termite');
+    engine.spawnMammal(92, engine.surfaceAt(92) + 12, 'mole');
     engine.spawnRobin(170, 56);
     seedStarterRain(engine, 160);
   } else if (preset === 'oldgrowth') {
     const waterLevel = Math.round(H * 0.68);
-    for (let x = 152; x < 248; x++) {
-      if (engine.surfaceY[x] > waterLevel) {
-        engine.surfaceWater[x] = engine.surfaceY[x] - waterLevel;
+    for (let x = 304; x < 496; x++) {
+      const surface = engine.surfaceY[x] * 0.5; // x is a grid column here
+      if (surface > waterLevel) {
+        engine.surfaceWater[x] = surface - waterLevel;
       }
     }
     for (const cx of [32, 82, 132, 244, 288]) {
-      engine.spawnFungalSpore(cx, engine.surfaceY[cx] + 8);
+      engine.spawnFungalSpore(cx, engine.surfaceAt(cx) + 8);
     }
     engine.spawnPlant(26, 'pine', seedlingGrowth(0.9), 1.32);
     engine.spawnPlant(58, 'oak', seedlingGrowth(0.92), 1.36);
@@ -484,37 +498,37 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.95), 1.0);
     }
 
-    engine.spawnWormSpecies(28, engine.surfaceY[28] + 12, 'nightcrawler', 'Clitellate');
-    engine.spawnWormSpecies(64, engine.surfaceY[64] + 13, 'nightcrawler', 'Adult');
-    engine.spawnWormSpecies(102, engine.surfaceY[102] + 6, 'red_wiggler', 'Clitellate');
-    engine.spawnWormSpecies(136, engine.surfaceY[136] + 5, 'red_wiggler', 'Clitellate');
-    engine.spawnWormSpecies(252, engine.surfaceY[252] + 4, 'pot_worm', 'Adult');
-    engine.spawnWormSpecies(286, engine.surfaceY[286] + 12, 'nightcrawler', 'Clitellate');
-    engine.spawnFlatworm(88, engine.surfaceY[88] + 10);
-    engine.spawnFlatworm(270, engine.surfaceY[270] + 10);
+    engine.spawnWormSpecies(28, engine.surfaceAt(28) + 12, 'nightcrawler', 'Clitellate');
+    engine.spawnWormSpecies(64, engine.surfaceAt(64) + 13, 'nightcrawler', 'Adult');
+    engine.spawnWormSpecies(102, engine.surfaceAt(102) + 6, 'red_wiggler', 'Clitellate');
+    engine.spawnWormSpecies(136, engine.surfaceAt(136) + 5, 'red_wiggler', 'Clitellate');
+    engine.spawnWormSpecies(252, engine.surfaceAt(252) + 4, 'pot_worm', 'Adult');
+    engine.spawnWormSpecies(286, engine.surfaceAt(286) + 12, 'nightcrawler', 'Clitellate');
+    engine.spawnFlatworm(88, engine.surfaceAt(88) + 10);
+    engine.spawnFlatworm(270, engine.surfaceAt(270) + 10);
     for (let i = 0; i < 40; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
     for (const sx of [46, 116, 256, 292]) engine.spawnSnail(sx);
     for (const sx of [62, 132, 266]) engine.spawnSlug(sx);
-    for (const x of [36, 78, 126, 260, 296]) engine.spawnArthropod(x, engine.surfaceY[x], 'cockroach');
-    for (const x of [24, 68, 110, 248, 282]) engine.spawnArthropod(x, engine.surfaceY[x], 'woodlouse');
-    for (const x of [50, 94, 144, 274]) engine.spawnArthropod(x, engine.surfaceY[x], 'millipede');
+    for (const x of [36, 78, 126, 260, 296]) engine.spawnArthropod(x, engine.surfaceAt(x), 'cockroach');
+    for (const x of [24, 68, 110, 248, 282]) engine.spawnArthropod(x, engine.surfaceAt(x), 'woodlouse');
+    for (const x of [50, 94, 144, 274]) engine.spawnArthropod(x, engine.surfaceAt(x), 'millipede');
     for (let t = 0; t < 12; t++) {
       const tx = t < 6 ? 70 + t * 2.5 : 272 + (t - 6) * 2.5;
-      engine.spawnArthropod(tx, engine.surfaceY[Math.floor(tx)] + 9 + (t % 3) * 2, 'termite');
+      engine.spawnArthropod(tx, engine.surfaceAt(tx) + 9 + (t % 3) * 2, 'termite');
     }
-    engine.spawnArthropod(82, engine.surfaceY[82], 'centipede');
-    engine.spawnArthropod(140, engine.surfaceY[140], 'centipede');
-    engine.spawnArthropod(264, engine.surfaceY[264], 'centipede');
-    engine.spawnArthropod(58, engine.surfaceY[58], 'ground_beetle');
-    engine.spawnArthropod(284, engine.surfaceY[284], 'ground_beetle');
-    engine.spawnArthropod(44, engine.surfaceY[44], 'spider');
-    engine.spawnArthropod(124, engine.surfaceY[124], 'spider');
-    engine.spawnArthropod(290, engine.surfaceY[290], 'spider');
-    engine.spawnMammal(74, engine.surfaceY[74] + 13, 'mole');
-    engine.spawnMammal(276, engine.surfaceY[276] + 12, 'mole');
-    engine.spawnMammal(42, engine.surfaceY[42], 'wombat');
-    engine.spawnMammal(118, engine.surfaceY[118], 'wombat');
-    engine.spawnMammal(286, engine.surfaceY[286], 'quoll');
+    engine.spawnArthropod(82, engine.surfaceAt(82), 'centipede');
+    engine.spawnArthropod(140, engine.surfaceAt(140), 'centipede');
+    engine.spawnArthropod(264, engine.surfaceAt(264), 'centipede');
+    engine.spawnArthropod(58, engine.surfaceAt(58), 'ground_beetle');
+    engine.spawnArthropod(284, engine.surfaceAt(284), 'ground_beetle');
+    engine.spawnArthropod(44, engine.surfaceAt(44), 'spider');
+    engine.spawnArthropod(124, engine.surfaceAt(124), 'spider');
+    engine.spawnArthropod(290, engine.surfaceAt(290), 'spider');
+    engine.spawnMammal(74, engine.surfaceAt(74) + 13, 'mole');
+    engine.spawnMammal(276, engine.surfaceAt(276) + 12, 'mole');
+    engine.spawnMammal(42, engine.surfaceAt(42), 'wombat');
+    engine.spawnMammal(118, engine.surfaceAt(118), 'wombat');
+    engine.spawnMammal(286, engine.surfaceAt(286), 'quoll');
     engine.spawnFrog(164);
     engine.spawnFrog(224);
     engine.spawnRobin(56, 48);
@@ -534,7 +548,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
 
     // Fungal spores through the thin rich layer, under the tree seedlings.
     for (const cx of [40, 96, 152, 208, 264, 300]) {
-      engine.spawnFungalSpore(cx, engine.surfaceY[cx] + 4);
+      engine.spawnFungalSpore(cx, engine.surfaceAt(cx) + 4);
     }
 
     // Every tree type, two of each as seedlings, spaced ~30 cells
@@ -581,27 +595,27 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     // No fruiting bodies at load (see Basin note).
 
     // Floodplain fauna (worm population topped up by seedWormPopulation).
-    engine.spawnFlatworm(178, engine.surfaceY[178] + 5);
+    engine.spawnFlatworm(178, engine.surfaceAt(178) + 5);
     for (let i = 0; i < 36; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
     for (const sx of [52, 132, 224, 288]) engine.spawnSnail(sx);
     for (const sx of [72, 168, 258]) engine.spawnSlug(sx);
-    for (const x of [42, 118, 206, 282]) engine.spawnArthropod(x, engine.surfaceY[x], 'cockroach');
-    for (const x of [32, 92, 162, 238, 298]) engine.spawnArthropod(x, engine.surfaceY[x], 'woodlouse');
-    for (const x of [62, 142, 222, 272]) engine.spawnArthropod(x, engine.surfaceY[x], 'millipede');
+    for (const x of [42, 118, 206, 282]) engine.spawnArthropod(x, engine.surfaceAt(x), 'cockroach');
+    for (const x of [32, 92, 162, 238, 298]) engine.spawnArthropod(x, engine.surfaceAt(x), 'woodlouse');
+    for (const x of [62, 142, 222, 272]) engine.spawnArthropod(x, engine.surfaceAt(x), 'millipede');
     for (let t = 0; t < 10; t++) {
       const tx = t < 5 ? 84 + t * 2.5 : 252 + (t - 5) * 2.5;
-      engine.spawnArthropod(tx, engine.surfaceY[Math.floor(tx)] + 5 + (t % 3), 'termite');
+      engine.spawnArthropod(tx, engine.surfaceAt(tx) + 5 + (t % 3), 'termite');
     }
-    engine.spawnArthropod(102, engine.surfaceY[102], 'centipede');
-    engine.spawnArthropod(246, engine.surfaceY[246], 'centipede');
-    engine.spawnArthropod(72, engine.surfaceY[72], 'ground_beetle');
-    engine.spawnArthropod(262, engine.surfaceY[262], 'ground_beetle');
-    engine.spawnArthropod(48, engine.surfaceY[48], 'spider');
-    engine.spawnArthropod(292, engine.surfaceY[292], 'spider');
-    engine.spawnMammal(96, engine.surfaceY[96] + 8, 'mole');
-    engine.spawnMammal(238, engine.surfaceY[238] + 8, 'mole');
-    engine.spawnMammal(64, engine.surfaceY[64], 'wombat');
-    engine.spawnMammal(282, engine.surfaceY[282], 'quoll');
+    engine.spawnArthropod(102, engine.surfaceAt(102), 'centipede');
+    engine.spawnArthropod(246, engine.surfaceAt(246), 'centipede');
+    engine.spawnArthropod(72, engine.surfaceAt(72), 'ground_beetle');
+    engine.spawnArthropod(262, engine.surfaceAt(262), 'ground_beetle');
+    engine.spawnArthropod(48, engine.surfaceAt(48), 'spider');
+    engine.spawnArthropod(292, engine.surfaceAt(292), 'spider');
+    engine.spawnMammal(96, engine.surfaceAt(96) + 8, 'mole');
+    engine.spawnMammal(238, engine.surfaceAt(238) + 8, 'mole');
+    engine.spawnMammal(64, engine.surfaceAt(64), 'wombat');
+    engine.spawnMammal(282, engine.surfaceAt(282), 'quoll');
     for (const fx of [88, 148, 216, 272]) engine.spawnFrog(fx);
     engine.spawnRobin(58, 96);
     engine.spawnRobin(176, 92);
@@ -644,21 +658,21 @@ export function seedWormPopulation(engine: TerrariumEngine, preset: PresetId): v
   while (spawned < target && attempts < target * 6) {
     attempts++;
     const species = speciesCycle[attempts % speciesCycle.length];
-    const x = 12 + engine.rng.ecology.next() * (engine.width - 24);
+    const x = 12 + engine.rng.ecology.next() * (engine.worldWidth - 24);
     const depth = species === 'nightcrawler' ? 9 + engine.rng.ecology.next() * 9 : species === 'red_wiggler' ? 3.5 + engine.rng.ecology.next() * 4 : 2 + engine.rng.ecology.next() * 3;
     const before = engine.worms.length;
     const stage: WormStage = engine.rng.ecology.next() < 0.45 ? 'Clitellate' : engine.rng.ecology.next() < 0.7 ? 'Adult' : 'Juvenile';
-    engine.spawnWormSpecies(x, engine.surfaceY[Math.floor(x)] + depth, species, stage);
+    engine.spawnWormSpecies(x, engine.surfaceAt(x) + depth, species, stage);
     if (engine.worms.length > before) spawned++;
   }
   const cocoonTarget = Math.floor(target / 5);
   for (let i = engine.wormCocoons.length; i < cocoonTarget; i++) {
-    const x = 16 + engine.rng.ecology.next() * (engine.width - 32);
+    const x = 16 + engine.rng.ecology.next() * (engine.worldWidth - 32);
     const species = speciesCycle[i % speciesCycle.length];
     engine.wormCocoons.push({
       id: engine.nextFaunaId++,
       x,
-      y: engine.surfaceY[Math.floor(x)] + 3 + engine.rng.ecology.next() * 6,
+      y: engine.surfaceAt(x) + 3 + engine.rng.ecology.next() * 6,
       species,
       incubation: engine.rng.ecology.next() * 8,
       duration: species === 'pot_worm' ? 9 : species === 'red_wiggler' ? 13 : 17,
@@ -669,7 +683,7 @@ export function seedWormPopulation(engine: TerrariumEngine, preset: PresetId): v
 export function seedStarterRain(engine: TerrariumEngine, count: number): void {
   for (let i = 0; i < count; i++) {
     engine.rain.push({
-      x: engine.rng.weather.next() * engine.width,
+      x: engine.rng.weather.next() * engine.worldWidth,
       y: engine.rng.weather.next() * 116,
       vx: engine.params.wind * 0.14,
       vy: 42 + engine.rng.weather.next() * 20,

@@ -50,11 +50,11 @@ export const MAX_COCOONS = 72;
 export const MUSHROOM_CARBON = 0.16;
 /** Structural carbon in one hyphal segment, in budget units. */
 export const HYPHA_CARBON = 0.0027;
-/** Hyphal tip extension speed, cells per sim-second. Segment growth
+/** Hyphal tip extension speed, world units per sim-second. Segment growth
  * progress advances at this bounded rate in the model, so sections
  * extend continuously instead of shooting in whole (tranche 7). */
 export const HYPHA_TIP_SPEED = 1.7;
-/** Root tip extension speed, cells per sim-second (slower than hyphae). */
+/** Root tip extension speed, world units per sim-second (slower than hyphae). */
 export const ROOT_TIP_SPEED = 0.85;
 /** Reserve carbon a genet keeps back before it will fruit. */
 export const FRUITING_RESERVE_FLOOR = 0.55;
@@ -105,7 +105,7 @@ export const PERCOLATION_PERM = [0.09, 0.09, 0.09, 0.5, 0.26, 0.34];
  * derived purely from simTime, so it is deterministic per seed and is
  * preserved across snapshot save/load with no extra state (simTime is
  * already persisted). One 60s cycle (~108 sim-days): 10s low water, an
- * 8s rise to a ~3.4-cell sheet across the whole plain, 12s flooded,
+ * 8s rise to a ~3.4-unit sheet across the whole plain, 12s flooded,
  * a 12s recession back to shallow residual water, then low water again.
  * Flood water entering/leaving is an accounted external flux
  * (water.floodIn / water.floodOut), and floodwater deposits a little
@@ -193,7 +193,7 @@ export function emptyLedger(): BudgetLedgerState {
     inputs: { water: 0, carbon: 0, nitrogen: 0, phosphorus: 0, biomass: 0 },
     outputs: { water: 0, carbon: 0, nitrogen: 0, phosphorus: 0, biomass: 0 },
     fluxes: {},
-    plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 },
+    plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0, burial: 0 },
   };
 }
 

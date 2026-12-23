@@ -3,7 +3,7 @@ import type { PlantSpecies } from './types';
 /**
  * Central entity scale calibration.
  *
- * The world grid is 320 x 340 cells. Entities used to be drawn and simulated
+ * The world is 320 x 340 units (640 x 680 half-unit cells since tranche 8). Entities used to be drawn and simulated
  * quite large relative to that grid, so canopies, mammals and even insects
  * crowded the cross-section. These factors shrink everything in general while
  * keeping a believable size hierarchy:
@@ -44,8 +44,10 @@ export const SCALE = {
   birdFrog: 0.65,
   /** Cockroach, woodlouse, termite, millipede, centipede, beetle, spider. */
   arthropod: 0.3, // tranche 7: insects/arthropods halved (was 0.6)
-  /** Slugs, snails, flatworms. */
+  /** Slugs, snails. */
   mollusk: 0.65,
+  /** Hammerhead flatworms: quarter of the old mollusk scale (tranche 8). */
+  flatworm: 0.1625,
   /** Earthworm segment spacing and thickness. */
   worm: 0.23, // tranche 7: worms halved (was 0.46)
   /** Springtails, pond critters, pollinators. */

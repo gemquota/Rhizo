@@ -6,6 +6,7 @@
  * change: bodies are the original method bodies.
  */
 import type { TerrariumEngine } from './engine';
+import { TREE_MORPHOLOGY } from './morphology';
 import { hash2D } from './constants';
 import { ghostRemaining, tipDrawProgress } from './smoothing';
 import { HYPHA_TIP_SPEED, ROOT_TIP_SPEED } from './constants';
@@ -120,17 +121,17 @@ export function drawSurfaceWater(
         if (pass === 'back') {
           ctx.beginPath();
           for (let px = startX; px <= endX; px++) {
-            const ripple = Math.sin(engine.simTime * 2.8 + px * 0.35) * 0.14;
-            const wy = (engine.surfaceY[px] - engine.surfaceWater[px] + ripple) * sy;
-            if (px === startX) ctx.moveTo(px * sx, wy);
-            else ctx.lineTo((px + 0.5) * sx, wy);
+            const ripple = Math.sin(engine.simTime * 2.8 + px * 0.175) * 0.14;
+            const wy = (engine.surfaceY[px] * 0.5 - engine.surfaceWater[px] + ripple) * sy;
+            if (px === startX) ctx.moveTo(px * 0.5 * sx, wy);
+            else ctx.lineTo((px + 0.5) * 0.5 * sx, wy);
           }
           for (let px = endX; px >= startX; px--) {
-            ctx.lineTo((px + 0.5) * sx, (engine.surfaceY[px] + 0.8) * sy);
+            ctx.lineTo((px + 0.5) * 0.5 * sx, (engine.surfaceY[px] * 0.5 + 0.8) * sy);
           }
           ctx.closePath();
-          const minY = (engine.surfaceY[startX] - 24) * sy;
-          const maxY = (engine.surfaceY[Math.floor((startX + endX) / 2)] + 2) * sy;
+          const minY = (engine.surfaceY[startX] * 0.5 - 24) * sy;
+          const maxY = (engine.surfaceY[Math.floor((startX + endX) / 2)] * 0.5 + 2) * sy;
           const wg = ctx.createLinearGradient(0, minY, 0, maxY);
           if (layer === 'moisture') {
             wg.addColorStop(0, 'rgba(130, 224, 250, 0.82)');
@@ -144,10 +145,10 @@ export function drawSurfaceWater(
         } else {
           ctx.beginPath();
           for (let px = startX; px <= endX; px++) {
-            const ripple = Math.sin(engine.simTime * 2.8 + px * 0.35) * 0.14;
-            const wy = (engine.surfaceY[px] - engine.surfaceWater[px] + ripple) * sy;
-            if (px === startX) ctx.moveTo((px + 0.5) * sx, wy);
-            else ctx.lineTo((px + 0.5) * sx, wy);
+            const ripple = Math.sin(engine.simTime * 2.8 + px * 0.175) * 0.14;
+            const wy = (engine.surfaceY[px] * 0.5 - engine.surfaceWater[px] + ripple) * sy;
+            if (px === startX) ctx.moveTo((px + 0.5) * 0.5 * sx, wy);
+            else ctx.lineTo((px + 0.5) * 0.5 * sx, wy);
           }
           ctx.strokeStyle = 'rgba(218, 244, 255, 0.65)';
           ctx.lineWidth = 1.4;
@@ -173,17 +174,18 @@ export function drawSoilSurfaceEdge(
   // stepping. Flat terrain stays exactly flat; cliffs stay sharp (the
   // profile itself is cliff-preserving, see smoothing.ts). Probe and
   // brushes still map to true grid cells — this is render-only.
-  const heights = profile ?? engine.surfaceY;
+  // profile: world-unit heights per grid column (renderer converts).
+  const heights = profile ?? Float32Array.from(engine.surfaceY, (v) => v * 0.5);
   const n = engine.width;
   ctx.save();
   ctx.beginPath();
-  ctx.moveTo(0.5 * sx, heights[0] * sy);
+  ctx.moveTo(0.25 * sx, heights[0] * sy);
   for (let x = 0; x < n - 1; x++) {
-    const midX = (x + 1) * sx;
+    const midX = (x + 1) * 0.5 * sx;
     const midY = ((heights[x] + heights[x + 1]) * 0.5) * sy;
-    ctx.quadraticCurveTo((x + 0.5) * sx, heights[x] * sy, midX, midY);
+    ctx.quadraticCurveTo((x + 0.5) * 0.5 * sx, heights[x] * sy, midX, midY);
   }
-  ctx.lineTo((n - 0.5) * sx, heights[n - 1] * sy);
+  ctx.lineTo((n - 0.5) * 0.5 * sx, heights[n - 1] * sy);
   ctx.strokeStyle = layer === 'mycelium' ? 'rgba(145, 165, 135, 0.25)' : 'rgba(196, 180, 146, 0.26)';
   ctx.lineWidth = 1.0;
   ctx.stroke();
@@ -195,16 +197,16 @@ export function drawSubsurfaceSparkles(ctx: CanvasRenderingContext2D, engine: Te
   const W = engine.width;
   const H = engine.height;
   const t = engine.simTime;
-  for (let y = Math.floor(H * 0.42); y < H - 6; y += 6) {
-    for (let x = 4; x < W - 4; x += 8) {
+  for (let y = Math.floor(H * 0.42); y < H - 12; y += 12) {
+    for (let x = 8; x < W - 8; x += 16) {
       const i = y * W + x;
       if (engine.material[i] === Material.Air || engine.material[i] === Material.Bedrock) continue;
       const m = engine.moisture[i];
       if (m < (boosted ? 0.44 : 0.66)) continue;
-      const phase = (t * (0.42 + m * 0.45) + hash2D(x * 1.9, y * 1.4) * 10) % 1;
+      const phase = (t * (0.42 + m * 0.45) + hash2D(x * 0.95, y * 0.7) * 10) % 1;
       ctx.fillStyle = `rgba(148, 218, 242, ${(boosted ? 0.44 : 0.2) * Math.sin(phase * Math.PI) * m})`;
       ctx.beginPath();
-      ctx.arc((x + 0.5) * sx, (y + phase * 2.2) * sy, boosted ? 1.8 : 1.1, 0, Math.PI * 2);
+      ctx.arc((x + 0.5) * 0.5 * sx, (y * 0.5 + phase * 2.2) * sy, boosted ? 1.8 : 1.1, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -241,6 +243,26 @@ export function drawRoots(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
 
   const alpha = engine.renderAlpha();
   for (const p of engine.plants) {
+    // Root collar / crown flare at the stem base, plus attachment
+    // segments for any parentless primary (legacy snapshots): roots
+    // must visibly connect to the trunk, never float below it.
+    const flareW = Math.max(1.2, (p.roots[0]?.thickness ?? 1) * 1.5) * Math.sqrt(sx / 3);
+    ctx.beginPath();
+    ctx.moveTo(p.baseX * sx - flareW, (p.baseY - 0.4) * sy);
+    ctx.quadraticCurveTo(p.baseX * sx, (p.baseY + 1.1) * sy, p.baseX * sx + flareW, (p.baseY - 0.4) * sy);
+    ctx.quadraticCurveTo(p.baseX * sx, (p.baseY + 0.25) * sy, p.baseX * sx - flareW, (p.baseY - 0.4) * sy);
+    ctx.fillStyle = `rgba(196, 164, 116, ${rootAlpha})`;
+    ctx.fill();
+    for (const r of p.roots) {
+      if (r.parentId !== null) continue;
+      if (Math.hypot(r.x - p.baseX, r.y - p.baseY) < 0.4) continue;
+      ctx.beginPath();
+      ctx.moveTo(p.baseX * sx, (p.baseY + 0.1) * sy);
+      ctx.lineTo(r.x * sx, r.y * sy);
+      ctx.lineWidth = Math.max(0.9, r.thickness * 1.1 * Math.sqrt(sx / 3));
+      ctx.strokeStyle = `rgba(214, 186, 140, ${rootAlpha})`;
+      ctx.stroke();
+    }
     const map = new Map(p.roots.map((r) => [r.id, r]));
     for (const r of p.roots) {
       if (r.parentId === null) continue;
@@ -265,17 +287,18 @@ export function drawRoots(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
       ctx.stroke();
       // Root hairs on fine laterals at deep zoom (LOD: only when a
       // cell is at least ~7px, so overview stays clean and fast).
-      if (sx >= 7 && (r.order ?? 0) >= 1 && progress > 0.6) {
+      if (sx >= 5 && (r.order ?? 0) >= 1 && progress > 0.6) {
         ctx.strokeStyle = `rgba(226, 208, 170, ${rootAlpha * 0.55})`;
         ctx.lineWidth = 0.5;
-        for (let k = 0; k < 3; k++) {
-          const t = 0.35 + k * 0.28;
+        const hairCount = Math.max(2, Math.round(5 * (TREE_MORPHOLOGY[p.species]?.root.hairDensity ?? 1)));
+        for (let k = 0; k < hairCount; k++) {
+          const t = 0.15 + (k / Math.max(1, hairCount)) * 0.75;
           const hx = lerp(parent.x, r.x, t * progress);
           const hy = lerp(parent.y, r.y, t * progress);
           const ha = r.angle + (hash2D(r.id * 3 + k, p.id) - 0.5) * 2.4;
           ctx.beginPath();
           ctx.moveTo(hx * sx, hy * sy);
-          ctx.lineTo((hx + Math.cos(ha) * 0.55) * sx, (hy + Math.sin(ha) * 0.55) * sy);
+          ctx.lineTo((hx + Math.cos(ha) * 0.8) * sx, (hy + Math.sin(ha) * 0.8) * sy);
           ctx.stroke();
         }
       }

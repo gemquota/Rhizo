@@ -9,21 +9,22 @@
  */
 import type { TerrariumEngine } from './engine';
 import { clamp, MAX_RAIN, MAX_SPLASH, HYPHA_CARBON } from './constants';
-import { Material, MATERIAL_LABELS, BrushTool, PlantSpecies, ProbeReading } from './types';
+import { CELL_AREA, COLUMN_WIDTH, Material, MATERIAL_LABELS, BrushTool, PlantSpecies, ProbeReading } from './types';
 import { SCALE } from './scale';
 import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 
 // ---------------- BRUSH TOOLS & PROBE ----------------
 
 export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number, gy: number, species: PlantSpecies, isClick = false): void {
-  const cx = clamp(Math.floor(gx), 0, engine.width - 1);
-  const cy = clamp(Math.floor(gy), 0, engine.height - 1);
+  // gx/gy are world units; cx/cy the grid column/row under the brush.
+  const cx = engine.colAt(gx);
+  const cy = engine.rowAt(gy);
 
   if (tool === 'rain') {
     for (let i = 0; i < 12; i++) {
       if (engine.rain.length < MAX_RAIN) {
         engine.rain.push({
-          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 20, 0, engine.width - 1),
+          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 20, 0, engine.worldWidth - 1),
           y: Math.max(0, gy - 6 + (engine.rng.ecology.next() - 0.5) * 8),
           vx: engine.getWindAt(gy) * 0.5,
           vy: 42 + engine.rng.ecology.next() * 16,
@@ -35,12 +36,13 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
       }
     }
   } else if (tool === 'water') {
-    for (let dx = -5; dx <= 5; dx++) {
+    // dx in columns: same 11-world-unit-wide depth profile.
+    for (let dx = -10; dx <= 10; dx++) {
       const x = clamp(cx + dx, 0, engine.width - 1);
-      const amount = 0.55 * (1 - Math.abs(dx) / 6);
-      engine.recordFlux('water', 'brushWater', amount, 'in');
+      const amount = 0.55 * (1 - Math.abs(dx) / 12);
+      engine.recordFlux('water', 'brushWater', amount * COLUMN_WIDTH, 'in');
       const runoff = engine.addSurfaceWater(x, amount);
-      if (runoff > 0) engine.recordFlux('water', 'runoff', runoff, 'out');
+      if (runoff > 0) engine.recordFlux('water', 'runoff', runoff * COLUMN_WIDTH, 'out');
     }
   } else if (tool === 'sediment') {
     for (let i = 0; i < 10; i++) {
@@ -48,8 +50,8 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
         const mat = engine.rng.ecology.next() < 0.52 ? Material.Sand : engine.rng.ecology.next() < 0.6 ? Material.Clay : Material.Loam;
         const brushOrganic = mat === Material.Loam ? 0.45 : 0.08;
         engine.splashes.push({
-          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 14, 2, engine.width - 3),
-          y: Math.min(engine.surfaceY[cx] - 3, gy + (engine.rng.ecology.next() - 0.5) * 5),
+          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 14, 2, engine.worldWidth - 3),
+          y: Math.min(engine.surfaceAt(gx) - 3, gy + (engine.rng.ecology.next() - 0.5) * 5),
           vx: (engine.rng.ecology.next() - 0.5) * 6,
           vy: 14 + engine.rng.ecology.next() * 8,
           life: 0,
@@ -73,8 +75,8 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     for (let i = 0; i < 9; i++) {
       if (engine.splashes.length < MAX_SPLASH) {
         engine.splashes.push({
-          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 16, 2, engine.width - 3),
-          y: Math.min(engine.surfaceY[cx] - 2, gy + (engine.rng.ecology.next() - 0.5) * 5),
+          x: clamp(gx + (engine.rng.ecology.next() - 0.5) * 16, 2, engine.worldWidth - 3),
+          y: Math.min(engine.surfaceAt(gx) - 2, gy + (engine.rng.ecology.next() - 0.5) * 5),
           vx: (engine.rng.ecology.next() - 0.5) * 7,
           vy: 6 + engine.rng.ecology.next() * 5,
           life: 0,
@@ -95,7 +97,7 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
       }
     }
   } else if (tool === 'excavate') {
-    const r = 6;
+    const r = 12; // cells: 6 world units
     let removedWater = 0;
     let removedCarbon = 0;
     let removedNitrogen = 0;
@@ -105,13 +107,13 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
         if (dx * dx + dy * dy <= r * r) {
           const x = cx + dx;
           const y = cy + dy;
-          if (x >= 0 && x < engine.width && y >= Math.floor(engine.height * 0.24) && y < engine.height - 4) {
+          if (x >= 0 && x < engine.width && y >= Math.floor(engine.height * 0.24) && y < engine.height - 8) {
             const i = engine.idx(x, y);
             if (engine.material[i] !== Material.Bedrock && engine.material[i] !== Material.Air) {
-              removedWater += engine.moisture[i];
-              removedCarbon += engine.organic[i];
-              removedNitrogen += engine.nitrogen[i];
-              removedPhosphorus += engine.phosphorus[i];
+              removedWater += engine.moisture[i] * CELL_AREA;
+              removedCarbon += engine.organic[i] * CELL_AREA;
+              removedNitrogen += engine.nitrogen[i] * CELL_AREA;
+              removedPhosphorus += engine.phosphorus[i] * CELL_AREA;
               engine.material[i] = Material.Air;
               engine.moisture[i] = 0;
               engine.organic[i] = 0;
@@ -126,7 +128,7 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     // carbon leaves with the spoil (accounted below), docked links are
     // cut, and territory ownership in the hole is cleared.
     const severed = engine.hyphae.filter(
-      (h) => (h.x - cx) * (h.x - cx) + (h.y - cy) * (h.y - cy) <= r * r,
+      (h) => (h.x - gx) * (h.x - gx) + (h.y - gy) * (h.y - gy) <= 36,
     );
     if (severed.length > 0) {
       const severedIds = new Set(severed.map((h) => h.id));
@@ -188,29 +190,27 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     // Spore brush inoculates spores, not a pre-grown network: each
     // click drops a small cluster that germinates if conditions suit.
     for (const dx of [-7, 0, 7]) {
-      engine.spawnFungalSpore(cx + dx, Math.max(engine.surfaceY[cx] + 3, cy));
+      engine.spawnFungalSpore(gx + dx, Math.max(engine.surfaceAt(gx) + 3, gy));
     }
     engine.soilDirty = true;
   } else if (tool === 'worm' && isClick) {
-    engine.spawnWorm(cx, Math.max(engine.surfaceY[cx] + 3, cy));
-    engine.spawnSpringtail(cx + (engine.rng.ecology.next() - 0.5) * 6);
+    engine.spawnWorm(gx, Math.max(engine.surfaceAt(gx) + 3, gy));
+    engine.spawnSpringtail(gx + (engine.rng.ecology.next() - 0.5) * 6);
   } else if (tool === 'fauna' && isClick) {
-    engine.spawnFaunaBrush(engine.activeFaunaBrush, cx, cy);
+    engine.spawnFaunaBrush(engine.activeFaunaBrush, gx, gy);
   } else if (tool === 'plant' && isClick) {
-    engine.spawnPlant(cx, species, 0.24);
+    engine.spawnPlant(gx, species, 0.24);
   }
 }
 
 
 export function probeAt(engine: TerrariumEngine, gx: number, gy: number): ProbeReading {
-  const x = clamp(Math.floor(gx), 0, engine.width - 1);
-  const y = clamp(Math.floor(gy), 0, engine.height - 1);
-  const i = engine.idx(x, y);
+  const i = engine.cellIndexAt(gx, gy);
   const mat = engine.material[i] as Material;
   return {
-    gx: x,
-    gy: y,
-    depthCm: mat === Material.Air ? 0 : Math.round(Math.max(0, y - engine.surfaceY[x]) * 0.8),
+    gx: Math.floor(gx),
+    gy: Math.floor(gy),
+    depthCm: mat === Material.Air ? 0 : Math.round(Math.max(0, gy - engine.surfaceAt(gx)) * 0.8),
     material: mat,
     materialLabel: MATERIAL_LABELS[mat],
     moisture: Math.round(engine.moisture[i] * 100),

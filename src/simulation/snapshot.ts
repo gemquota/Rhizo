@@ -4,15 +4,17 @@ import type { BudgetLedgerState, PresetId, SimParams } from './types';
 /**
  * Versioned world snapshot format.
  *
- * Grid fields are quantised to one byte per cell and base64-encoded, which
- * keeps a full 320x340 world around 2.6 MB of JSON — small enough for
- * localStorage and for export/import as a file. Quantisation precision is
+ * Grid fields are quantised to one byte per cell and base64-encoded; a
+ * full 640x680 world (v4) is around 6.4 MB of JSON. v1-v3 snapshots
+ * (320x340 grid) are upsampled 2x2 on restore — entity coordinates are
+ * world units in every version, so only the fields change resolution.
+ * Quantisation precision is
  * 1/255 for 0..1 fields, so a restored world continues deterministically
  * from the restored state but is not bit-identical to the pre-save floats.
  * Entities (plants, hyphae, fauna, particles) are stored as plain JSON.
  */
 
-export const SNAPSHOT_VERSION = 3;
+export const SNAPSHOT_VERSION = 4;
 /** Oldest snapshot version this build can still restore (migrated on load). */
 export const MIN_SNAPSHOT_VERSION = 1;
 export const SNAPSHOT_KIND = 'rhizosphere-snapshot';

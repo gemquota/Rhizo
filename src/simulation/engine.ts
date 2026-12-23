@@ -15,6 +15,7 @@ import {
   type RngStreams,
 } from './rng';
 import {
+  clamp,
   emptyLedger,
   FIXED_DT,
   hash2D,
@@ -39,8 +40,12 @@ import {
   Flatworm,
   Frog,
   FungalGenet,
+  CELL_AREA,
+  COLUMN_WIDTH,
   GRID_H,
   GRID_W,
+  WORLD_H,
+  WORLD_W,
   HyphaGhost,
   HyphaNode,
   HyphaPulse,
@@ -99,11 +104,15 @@ export {
 } from './constants';
 
 export class TerrariumEngine {
+  /** Grid columns/rows (cells). Entity coordinates are world units. */
   readonly width = GRID_W;
   readonly height = GRID_H;
   readonly size = GRID_W * GRID_H;
+  /** Physical world extent in world units (entity coordinate space). */
+  readonly worldWidth = WORLD_W;
+  readonly worldHeight = WORLD_H;
 
-  // Cellular substrate arrays (61,440 cells)
+  // Cellular substrate arrays (640x680 = 435,200 cells)
   material: Uint8Array;
   moisture: Float32Array;
   organic: Float32Array;
@@ -132,7 +141,9 @@ export class TerrariumEngine {
   lightVersion = 0;
   grainSeed: Float32Array;
 
-  // Columnar caches
+  // Columnar caches (per grid column). surfaceY is a grid ROW index;
+  // use surfaceAt(worldX) for the world-unit surface height.
+  // surfaceWater is depth in world units; rootStabilization 0..1.
   surfaceY: Int16Array;
   surfaceWater: Float32Array;
   rootStabilization: Float32Array;
@@ -189,11 +200,14 @@ export class TerrariumEngine {
   strataClock = 0;
 
   /**
-   * Closed resource-budget ledger. Units are internal but consistent:
-   * 1 water unit = one saturated soil cell (moisture 1.0) or one unit of
-   * surface-water depth in a column; 1 carbon unit = one cell at organic
-   * 1.0 or one unit of plant biomass; 1 nutrient unit = one cell at
-   * nutrients 1.0. Storage is recomputed from world state (soil fields +
+   * Closed resource-budget ledger. Units are internal but consistent
+   * and unchanged by the tranche-8 grid doubling: 1 water unit =
+   * moisture 1.0 over one square world unit (four cells) or one unit
+   * of surface-water depth over one world unit of width (two
+   * columns); 1 carbon unit = organic 1.0 over one square world unit
+   * or one unit of plant biomass; likewise nutrients. Field storage
+   * is sum(concentration) * CELL_AREA, surface storage is
+   * sum(depth) * COLUMN_WIDTH. Storage is recomputed from world state (soil fields +
    * surface water + in-flight rain/particles + plant buffers/biomass +
    * mushrooms), so closureError = storage - (initial + in - out) exposes
    * any unaccounted creation/destruction. Inactive while a preset is being
@@ -218,7 +232,7 @@ export class TerrariumEngine {
   /** @internal subsystem access */ faunaTimer = 0;
   /** @internal subsystem access */ seedRainTimer = 0;
   /** @internal subsystem access */ windPhase = 0;
-  /** @internal subsystem access */ hydroRowCursor = 0; // staggered updates for smooth 60fps on 320x340
+  /** @internal subsystem access */ hydroRowCursor = 0; // staggered row updates (soil.ts strides rows)
   /** Count of hyphae with dockedPlantId set, maintained at every mutation
    * point (addHyphaNode, killPlant undocking, preset load, snapshot
    * restore) so updateMycelium can skip the colony scan when none are
@@ -271,7 +285,9 @@ export class TerrariumEngine {
     for (let i = 0; i < this.size; i++) {
       const x = i % this.width;
       const y = (i / this.width) | 0;
-      this.grainSeed[i] = hash2D(x * 1.31, y * 1.73);
+      // Grain hashed in world coordinates: same physical grain scale
+      // as the 320x340 grid, now sampled at half-unit resolution.
+      this.grainSeed[i] = hash2D(x * 0.5 * 1.31, y * 0.5 * 1.73);
     }
 
     this.loadPreset(initialPreset, seed);
@@ -294,6 +310,8 @@ export class TerrariumEngine {
     (copy as { width: number }).width = this.width;
     (copy as { height: number }).height = this.height;
     (copy as { size: number }).size = this.size;
+    (copy as { worldWidth: number }).worldWidth = this.worldWidth;
+    (copy as { worldHeight: number }).worldHeight = this.worldHeight;
 
     copy.material = this.material.slice();
     copy.moisture = this.moisture.slice();
@@ -409,14 +427,89 @@ export class TerrariumEngine {
     return copy;
   }
 
+  /** Cell index from grid column/row. */
   idx(x: number, y: number): number {
     return y * this.width + x;
   }
 
+  /** Grid column containing a world-unit x. */
+  colAt(worldX: number): number {
+    return clamp(Math.floor(worldX * 2), 0, this.width - 1);
+  }
+
+  /** Grid row containing a world-unit y. */
+  rowAt(worldY: number): number {
+    return clamp(Math.floor(worldY * 2), 0, this.height - 1);
+  }
+
+  /** Cell index containing a world-unit point. */
+  cellIndexAt(worldX: number, worldY: number): number {
+    return this.rowAt(worldY) * this.width + this.colAt(worldX);
+  }
+
+  /** Surface height in world units at a world-unit x. */
+  surfaceAt(worldX: number): number {
+    return this.surfaceY[this.colAt(worldX)] * 0.5;
+  }
+
+  /** Surface-water depth (world units) at a world-unit x. */
+  surfaceWaterAt(worldX: number): number {
+    return this.surfaceWater[this.colAt(worldX)];
+  }
+
+  /** Ground-light fraction at a world-unit x. */
+  groundLightAt(worldX: number): number {
+    return this.groundLight[this.colAt(worldX)];
+  }
+
+  /** Solid test at a world-unit point. */
   isSolid(x: number, y: number): boolean {
-    if (x < 0 || x >= this.width || y < 0) return false;
-    if (y >= this.height) return true;
-    return this.material[y * this.width + x] !== Material.Air;
+    if (x < 0 || x >= this.worldWidth || y < 0) return false;
+    if (y >= this.worldHeight) return true;
+    return this.material[this.cellIndexAt(x, y)] !== Material.Air;
+  }
+
+  /**
+   * Base cell of the 2x2 block (one square world unit) containing cell
+   * i, clamped so the block stays in bounds. Point interactions that
+   * acted on one tranche-7 cell act on this block, preserving both
+   * the mass transferred and the per-cell concentration change.
+   */
+  /** @internal subsystem access */ blockBase(i: number): number {
+    const cx = Math.min(i % this.width, this.width - 2);
+    const cy = Math.min((i / this.width) | 0, this.height - 2);
+    return cy * this.width + cx;
+  }
+
+  /** Add mass to a 2x2 block, split evenly; returns overflow mass. */
+  /** @internal subsystem access */ addToBlock(field: Float32Array, i: number, mass: number): number {
+    if (mass <= 0) return 0;
+    const base = this.blockBase(i);
+    const share = mass * 0.25;
+    return (
+      this.addToField(field, base, share) +
+      this.addToField(field, base + 1, share) +
+      this.addToField(field, base + this.width, share) +
+      this.addToField(field, base + this.width + 1, share)
+    );
+  }
+
+  /**
+   * Take up to `mass` from a 2x2 block, never drawing a cell below
+   * `floorConc` concentration. Returns mass actually taken. Each cell
+   * gives up at most `mass` concentration (mass/4 per cell over
+   * CELL_AREA), matching one old cell giving up `mass`.
+   */
+  /** @internal subsystem access */ takeFromBlock(field: Float32Array, i: number, mass: number, floorConc = 0): number {
+    if (mass <= 0) return 0;
+    const base = this.blockBase(i);
+    let taken = 0;
+    for (const j of [base, base + 1, base + this.width, base + this.width + 1]) {
+      const delta = Math.min(Math.max(0, field[j] - floorConc), mass);
+      field[j] -= delta;
+      taken += delta * CELL_AREA;
+    }
+    return taken;
   }
 
 
@@ -455,7 +548,11 @@ export class TerrariumEngine {
       nitrogen += this.nitrogen[i];
       phosphorus += this.phosphorus[i];
     }
-    for (let x = 0; x < this.width; x++) water += this.surfaceWater[x];
+    water *= CELL_AREA;
+    carbon *= CELL_AREA;
+    nitrogen *= CELL_AREA;
+    phosphorus *= CELL_AREA;
+    for (let x = 0; x < this.width; x++) water += this.surfaceWater[x] * COLUMN_WIDTH;
     for (const r of this.rain) water += r.water;
     for (const sp of this.splashes) {
       water += sp.water ?? 0;
@@ -509,25 +606,44 @@ export class TerrariumEngine {
   }
 
   /**
-   * Add an amount to a 0..1 soil field cell, returning the amount that did
-   * not fit. Callers account the overflow in the ledger instead of letting
-   * a clamp silently destroy mass.
+   * Add a MASS (budget units) to a 0..1 concentration field cell,
+   * returning the mass that did not fit. Concentration rises by
+   * mass / CELL_AREA. Callers account the overflow in the ledger
+   * instead of letting a clamp silently destroy mass.
    */
-  /** @internal subsystem access */ addToField(field: Float32Array, i: number, amount: number): number {
-    if (amount <= 0) return 0;
-    const room = Math.max(0, 1 - field[i]);
-    const added = Math.min(room, amount);
-    field[i] += added;
-    return amount - added;
+  /** @internal subsystem access */ addToField(field: Float32Array, i: number, mass: number): number {
+    if (mass <= 0) return 0;
+    const roomMass = Math.max(0, 1 - field[i]) * CELL_AREA;
+    const addedMass = Math.min(roomMass, mass);
+    field[i] += addedMass / CELL_AREA;
+    return mass - addedMass;
   }
 
-  /** Add surface water to a column; returns overflow above the depth cap. */
+  /** Add surface-water DEPTH (world units) to a grid column; returns
+   * overflow depth above the cap. Mass = depth * COLUMN_WIDTH. */
   /** @internal subsystem access */ addSurfaceWater(x: number, amount: number): number {
     if (amount <= 0) return 0;
     const room = Math.max(0, MAX_SURFACE_WATER - this.surfaceWater[x]);
     const added = Math.min(room, amount);
     this.surfaceWater[x] += added;
     return amount - added;
+  }
+
+  /** Stamp burrow/compaction over a 2x2 block (one square unit). */
+  /** @internal subsystem access */ stampBurrow(ci: number, burrowDelta: number, compactionDelta: number, compactionFloor: number): void {
+    const base = this.blockBase(ci);
+    for (const j of [base, base + 1, base + this.width, base + this.width + 1]) {
+      this.burrowField[j] = Math.min(1, this.burrowField[j] + burrowDelta);
+      this.compaction[j] = Math.max(compactionFloor, this.compaction[j] - compactionDelta);
+    }
+  }
+
+  /** Raise burrow field to at least `value` over a 2x2 block. */
+  /** @internal subsystem access */ stampBurrowSet(ci: number, value: number): void {
+    const base = this.blockBase(ci);
+    for (const j of [base, base + 1, base + this.width, base + this.width + 1]) {
+      this.burrowField[j] = Math.max(this.burrowField[j], value);
+    }
   }
 
   /**
@@ -538,23 +654,19 @@ export class TerrariumEngine {
    */
   faunaSoilExchange(ci: number, organicConsume: number, organicReturn: number, nutrientReturn: number): number {
     if (this.material[ci] === Material.Air || this.material[ci] === Material.Bedrock) return 0;
-    const consumed = Math.min(this.organic[ci], Math.max(0, organicConsume));
+    // Mass-based over the 2x2 block (one square world unit), as one
+    // tranche-7 cell: same mass moved, same concentration deltas.
+    const consumed = this.takeFromBlock(this.organic, ci, Math.max(0, organicConsume));
     if (consumed <= 0) return 0;
     const scale = consumed / Math.max(1e-9, organicConsume);
-    this.organic[ci] -= consumed;
     const returned = Math.min(consumed, organicReturn * scale);
-    // addToField inlined (called per worm per fauna tick)
-    const organicAdded = returned <= 0 ? 0 : Math.min(Math.max(0, 1 - this.organic[ci]), returned);
-    this.organic[ci] += organicAdded;
-    const organicOverflow = returned <= 0 ? 0 : returned - organicAdded;
+    const organicOverflow = this.addToBlock(this.organic, ci, returned);
     const nutrientWanted = nutrientReturn * scale;
     // Fauna mineralisation releases N and P at tissue ratio (72:28).
     const nWanted = nutrientWanted * NITROGEN_SHARE;
     const pWanted = nutrientWanted * PHOSPHORUS_SHARE;
-    const nAdded = nWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.nitrogen[ci]), nWanted);
-    const pAdded = pWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.phosphorus[ci]), pWanted);
-    this.nitrogen[ci] += nAdded;
-    this.phosphorus[ci] += pAdded;
+    const nAdded = nWanted - this.addToBlock(this.nitrogen, ci, nWanted);
+    const pAdded = pWanted - this.addToBlock(this.phosphorus, ci, pWanted);
     const respired = consumed - returned + organicOverflow;
     if (respired > 0) this.recordFluxKey('carbon.faunaRespiration', 'carbon', respired, 'out');
     if (nAdded > 0) this.recordFluxKey('nitrogen.faunaMineralisation', 'nitrogen', nAdded, 'in');
@@ -570,11 +682,11 @@ export class TerrariumEngine {
    */
   faunaDeposit(ci: number, organicAmount: number, nutrientAmount: number): void {
     if (this.material[ci] === Material.Air || this.material[ci] === Material.Bedrock) return;
-    const organicOverflow = this.addToField(this.organic, ci, organicAmount);
+    const organicOverflow = this.addToBlock(this.organic, ci, organicAmount);
     const nAmount = nutrientAmount * NITROGEN_SHARE;
     const pAmount = nutrientAmount * PHOSPHORUS_SHARE;
-    const nOverflow = this.addToField(this.nitrogen, ci, nAmount);
-    const pOverflow = this.addToField(this.phosphorus, ci, pAmount);
+    const nOverflow = this.addToBlock(this.nitrogen, ci, nAmount);
+    const pOverflow = this.addToBlock(this.phosphorus, ci, pAmount);
     this.recordFluxKey('carbon.faunaImport', 'carbon', organicAmount, 'in');
     this.recordFluxKey('nitrogen.faunaImport', 'nitrogen', nAmount, 'in');
     this.recordFluxKey('phosphorus.faunaImport', 'phosphorus', pAmount, 'in');

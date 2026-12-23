@@ -558,7 +558,11 @@ export interface Plant {
   stressLight: number;
   stressAge: number;
   /** Cumulative stress exposure by cause, used to attribute death. */
-  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number; shade: number; ph: number };
+  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number; shade: number; ph: number; burial: number };
+  /** Sustained burial time (sim-seconds), drives adventitious roots. */
+  burialTimer?: number;
+  /** Current burial depth of the root crown below surface (derived). */
+  burialDepth?: number;
   /** Absolute light intercepted at this plant's leaves last light tick
    * (~0..1.12, fraction-of-full-sun scale; derived, recomputed). */
   interceptedLight: number;
@@ -850,7 +854,7 @@ export interface ProbeReading {
   light: number;
 }
 
-export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence' | 'shade' | 'ph';
+export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence' | 'shade' | 'ph' | 'burial';
 
 /** Resources tracked by the closed-budget ledger. Biomass is the living
  * plant-carbon subset of the carbon budget, tracked as its own sub-ledger. */
@@ -985,6 +989,26 @@ export const PRESETS: PresetMeta[] = [
   },
 ];
 
-// Tall vertical cross-section world grid: 320 x 340 = 108,800 cells
-export const GRID_W = 320;
-export const GRID_H = 340;
+/**
+ * World geometry (tranche 8): the physical world is WORLD_W x WORLD_H
+ * world units (unchanged since tranche 1, so every entity coordinate,
+ * length, speed and radius in the codebase is in world units), while
+ * the cellular substrate grid is GRID_W x GRID_H cells of CELL_SIZE
+ * world units each — 640x680 cells of 0.5x0.5 units, double the
+ * tranche-7 resolution in each axis at the same physical size.
+ *
+ * Budget units are preserved from earlier tranches: 1 unit of a soil
+ * resource = concentration 1.0 over 1 square world unit, so a cell at
+ * concentration c holds c * CELL_AREA budget units, and surface water
+ * of depth d in one column holds d * COLUMN_WIDTH units. Field values
+ * stay concentrations (0..1 thresholds unchanged); every flux that
+ * touches a field converts mass <-> concentration through CELL_AREA.
+ */
+export const WORLD_W = 320;
+export const WORLD_H = 340;
+export const CELLS_PER_UNIT = 2;
+export const GRID_W = WORLD_W * CELLS_PER_UNIT; // 640 columns
+export const GRID_H = WORLD_H * CELLS_PER_UNIT; // 680 rows
+export const CELL_SIZE = 1 / CELLS_PER_UNIT; // 0.5 world units
+export const CELL_AREA = CELL_SIZE * CELL_SIZE; // 0.25 sq units
+export const COLUMN_WIDTH = CELL_SIZE; // 0.5 world units

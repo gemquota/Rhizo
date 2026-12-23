@@ -487,6 +487,112 @@ lengths, tip displacement and branching are unit-tested; the look
 needs a live check).
 
 
+## Double-resolution grid, orientation, version (tranche 8)
+
+The simulation grid is now 640x680 half-unit cells over the same
+320x340 world. Design: **entity coordinates stay in world units**
+(320x340); cells are 0.5 units (`CELL_SIZE`), so preset spawns,
+root/hypha lengths, fauna sizes/speeds and brush radii kept their
+physical meaning and only cell-space code changed. Constants live in
+`src/simulation/types.ts` (`WORLD_W/H`, `GRID_W/H`, `CELLS_PER_UNIT`,
+`CELL_AREA = 0.25`, `COLUMN_WIDTH = 0.5`); `surfaceY` stores row
+indices per grid column, with `surfaceAt(worldX)`, `colAt`, `rowAt`
+and `cellIndexAt` helpers converting at the boundary.
+
+Unit rescaling: field values remain concentrations (0..1 thresholds
+unchanged); a cell holds concentration x `CELL_AREA` budget mass and
+a surface-water depth `d` in a column holds `d x COLUMN_WIDTH`, so
+budget storage, ledger fluxes and closure stay in tranche-7 units.
+Point interactions that acted on one old cell act on a 2x2 block
+(`addToBlock`/`takeFromBlock`), preserving mass transferred and
+per-cell concentration deltas. Percolation and biogeochemistry run
+on a rotating stride-4 row schedule with doubled per-visit rates;
+infiltration, soil evaporation and light stamps cover the same
+physical depth/footprint at double row/column counts.
+
+Snapshots are **v4** (640x680 fields, ~6.4 MB JSON). v1-v3 snapshots
+at 320x340 upsample 2x2 (byte replication) on restore and keep
+simulating; legacy combined nutrients still split 72:28. Seed codes
+are unchanged and produce comparable worlds (RNG streams re-map at
+the new resolution, so worlds are not identical to tranche 7).
+Experiment clone remains bit-identical. Golden fingerprints were
+deliberately updated.
+
+Also in tranche 8:
+
+- **Portrait/landscape toggle** (header): forces a tall canvas with
+  controls below, or a wide canvas with side controls, regardless of
+  device orientation. Defaults to auto from viewport aspect until
+  toggled; choice persists in localStorage. Experiment split is
+  side-by-side in landscape, stacked A-over-B in portrait.
+- **Version info** in the settings drawer footer, from
+  `src/version.ts`: app version, tranche, grid dimensions, snapshot
+  format version and world size.
+- **Flatworms quarter size** (`SCALE.flatworm = 0.1625`, a quarter of
+  the old mollusk scale; body length ~2.2 units, slower cruise,
+  population cap 5 -> 10). Other small fauna unchanged from tranche 7:
+  worm 0.23, arthropod 0.3, microfauna 0.35, slugs/snails 0.65.
+- **Roots attach to the plant**: every plant has a root crown node at
+  the stem base and all primaries are crown children (before, primaries
+  were parentless endpoints offset below the base and the renderer
+  skipped them, so roots appeared detached). Crown follows the base
+  as terrain shifts; renderer draws a root collar/flare and attachment
+  segments for legacy snapshots. Branching deepened to orders 0-4
+  with higher lateral probabilities, finer rootlets, denser root
+  hairs at deep zoom, structural thickening and fine-root turnover;
+  root caps raised (trees 340, herbs 110).
+
+- **Tree developmental morphology** (`src/simulation/morphology.ts`):
+  data-driven species profiles (oak/birch/pine/willow/aspen) for node
+  counts, branch arrangement/angle/asymmetry/droop, leaf shape
+  (lobed/triangular/needle/lanceolate/round), bark colours/texture
+  and root architecture (spread/depth, primary count, branching and
+  root-hair density, wired into root growth and erosion binding).
+  Seedlings are leafy from emergence (stem leaf + leaf pair, solid
+  green stem, 1-4 trunk nodes), saplings have small leaves and
+  lighter-than-adult bark, and adult size/canopy requires the
+  species' 2-8 trunk nodes (individual target by seeded hash).
+  Every trunk node bears two branches (pine: whorls); leaves unfurl
+  from buds/dots and maximum leaf size scales with tree maturity, so
+  existing leaves enlarge as the tree grows. Bark interpolates
+  green -> light sapling -> adult, base darkest, tip greenest.
+  Light-field stamps use the same leaf growth/size as rendering.
+- **Burial/sedimentation**: plants are anchored at the root crown;
+  deposition no longer lifts them (the old base-drift separated
+  shoot from roots). Burial depth is tracked; the plant elongates
+  stem through sediment at a carbon cost and species rate
+  (willow/reed fast, pine/agave poor), buried stem renders pale and
+  continuous crown-to-tip, prolonged deep burial stresses and can
+  kill (`burial` death cause), and sustained burial sprouts
+  adventitious roots from buried nodes (willow/aspen high, pine
+  low). Bare sediment without roots or hyphae erodes ~2.3x faster;
+  root + hyphal binding shields sediment, slowing net surface rise.
+- **Terrain bitmap glitch fixed**: the tranche-7 doubled bitmap
+  left stale RGB in air pixels (alpha-only clearing), which bled
+  through bilinear filtering as ghost terrain/dark fringe after
+  erosion, carving or preset switches, with uncorrelated grain
+  speckling strata. Tranche 8 writes the native 640x680 bitmap
+  directly, clears air/vacated rows to fully transparent black,
+  uses correlated low-amplitude grain and low smoothing quality
+  (no double filtering). Pixel tests cover preset switch high->low,
+  cliff sharpness and flat-floodplain uniformity.
+
+- **Fauna wander + size fixes**: angle steering lerped across the
+  +/-pi wrap and vertical bounces forced rightward headings, piling
+  worms/flatworms/moles into the bottom-right corner (mean worm x
+  was 313/320). Steering is now wrap-aware, bounces preserve
+  horizontal direction, and walls steer fauna back inward; mean
+  worm x is ~155 with none in the bottom-right. Fauna body scale
+  was clamped (0.75-2.2) while zoom grew to 18, so creatures
+  shrank relative to terrain when zooming; body size is now exactly
+  proportional to zoom (constant in world units) for all fauna.
+
+Limitations: mycelium field stamps are sparser per cell (same
+physical footprint); stride-4 staggering means a given row's
+chemistry updates every fourth step at doubled rate; snapshot JSON
+roughly quadrupled; visual look (root attachment, flatworm size,
+orientation layouts) needs a live check.
+
 ## Controls
 
 - **Presets** (top bar): Watershed Basin, Mineral Terraces, Fresh Bedrock,
