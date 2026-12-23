@@ -369,16 +369,17 @@ export function updateSpores(engine: TerrariumEngine, dt: number): void {
     if (s.y >= sy) {
       const idx = engine.idx(gx, Math.min(engine.height - 1, sy));
       if (s.kind === 'fungal') {
-        if (engine.moisture[idx] > 0.34 && engine.organic[idx] > 0.14 && engine.hyphae.length < MAX_HYPHAE - 50) {
+        // Landed fungal spores join the spore bank as new genets; they
+        // germinate under suitable conditions like preset spores.
+        if (engine.moisture[idx] > 0.3 && engine.organic[idx] > 0.12) {
           let near = false;
-          for (let hi = 0; hi < engine.hyphae.length; hi += 6) {
-            const h = engine.hyphae[hi];
-            if (Math.hypot(h.x - gx, h.y - (sy + 4)) < 14) {
+          for (const genet of engine.genets) {
+            if (Math.hypot(genet.sporeX - gx, genet.sporeY - (sy + 4)) < 16) {
               near = true;
               break;
             }
           }
-          if (!near) engine.spawnMyceliumColony(gx, sy + 4, 14);
+          if (!near) engine.spawnFungalSpore(gx, sy + 4);
         }
       } else if (s.kind === 'seed' && s.species) {
         tryGerminate(engine, gx, s.species);

@@ -11,6 +11,7 @@ import type { TerrariumEngine } from './engine';
 import { clamp, lerp, MAX_PLANTS, MAX_SPLASH, MUSHROOM_CARBON, TREE_SPECIES, TREE_SPECIES_SET, CLONAL_SPECIES_SET, SPECIES_TRAITS, computeGrowthStage } from './constants';
 import { Material, PlantSpecies, Season, PlantNode, RootNode, Plant, DeathCause } from './types';
 import { SCALE, plantScaleFor } from './scale';
+import { lightResponse, lightStress, updateLightField } from './light';
 
 // ---------------- 14-SPECIES PROCEDURAL FLORA ----------------
 
@@ -112,7 +113,9 @@ export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpe
     stressNutrient: 0,
     stressLight: 0,
     stressAge: 0,
-    stressExposure: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 },
+    stressExposure: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 },
+    interceptedLight: 0,
+    canopyHeight: 0,
     mycorrhizalLinks: 0,
     nutrientTarget: 0.75,
     fungalSupport: 0,
@@ -265,8 +268,18 @@ export function tryNaturalColonization(engine: TerrariumEngine): void {
   ) {
     return;
   }
+  // Ground-light gate: the canopy decides who can establish beneath it.
+  // Light-demanders (grass/wildflower/tree seedlings) rarely germinate
+  // in deep shade; shade-tolerant fern/moss establish preferentially
+  // there. Ground light is the light field's per-column fraction.
+  const groundLight = engine.groundLight[x];
+  const deepShade = groundLight < 0.32;
   const species: PlantSpecies =
-    org < 0.16
+    deepShade && org >= 0.16
+      ? engine.rng.plants.next() < 0.62
+        ? 'fern'
+        : 'moss'
+      : org < 0.16
       ? 'moss'
       : org < 0.34
         ? engine.rng.plants.next() < 0.55
@@ -295,58 +308,25 @@ export function tryGerminate(engine: TerrariumEngine, x: number, species: PlantS
 }
 
 export function updatePlants(engine: TerrariumEngine, dt: number): void {
-  // Canopy shade: larger, more mature neighbours shade smaller plants.
-  // O(n^2) with n <= 110 every plant tick is cheap and gives understory
-  // light stress / tree competition without a full light field.
-  // Same stable baseX order, scores and accumulation order as the
-  // allocating version this replaces; only the storage is reused.
-  // Sorting indices with an index tie-break reproduces the stable
-  // sort of the plant array exactly.
+  // Real canopy light field: leaf area attenuates incoming sunlight
+  // row by row (Beer-Lambert, slanted beam), and each plant's
+  // intercepted light is sampled at its own leaves. Taller plants
+  // intercept first; understory lives on what gets through.
+  updateLightField(engine);
   const plants = engine.plants;
   const n = plants.length;
-  const order = engine.shadeOrder;
-  const scores = engine.shadeScores;
-  const shadeByPlant = engine.shadeByPlant;
-  for (let i = 0; i < n; i++) order[i] = i;
-  // Insertion sort: n <= 110 and baseX order changes little per tick.
-  for (let i = 1; i < n; i++) {
-    const v = order[i];
-    const vx = plants[v].baseX;
-    let j = i - 1;
-    while (j >= 0 && (plants[order[j]].baseX > vx || (plants[order[j]].baseX === vx && order[j] > v))) {
-      order[j + 1] = order[j];
-      j--;
-    }
-    order[j + 1] = v;
-  }
-  for (let idx = 0; idx < n; idx++) {
-    const p = plants[order[idx]];
-    scores[idx] = Math.sqrt(Math.max(0.01, p.biomass)) * (0.35 + p.maturity);
-  }
-  for (let idx = 0; idx < n; idx++) {
-    const p = plants[order[idx]];
-    const ownScore = scores[idx];
-    let total = 0;
-    for (let j = idx - 1; j >= 0 && p.baseX - plants[order[j]].baseX <= 30; j--) {
-      if (scores[j] > ownScore * 1.25) {
-        total += (1 - (p.baseX - plants[order[j]].baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
-      }
-    }
-    for (let j = idx + 1; j < n && plants[order[j]].baseX - p.baseX <= 30; j++) {
-      if (scores[j] > ownScore * 1.25) {
-        total += (1 - (plants[order[j]].baseX - p.baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
-      }
-    }
-    shadeByPlant[order[idx]] = clamp(total, 0, 0.78);
-  }
   const dead = engine.deadPlantScratch;
   dead.length = 0;
   // Index loop with live length, matching for..of over an array that
-  // advancePlant may append clonal daughters to. Appended plants have
-  // no shade entry this tick (shade 0, as the old Map lookup gave).
+  // advancePlant may append clonal daughters to. Appended plants use
+  // the ground light at their column until the next light tick.
   for (let i = 0; i < plants.length; i++) {
     const p = plants[i];
-    advancePlant(engine, p, dt, false, i < n ? shadeByPlant[i] : 0);
+    const light =
+      i < n
+        ? engine.lightByPlant[i]
+        : engine.incomingLightNow * engine.groundLight[clamp(Math.floor(p.baseX), 0, engine.width - 1)];
+    advancePlant(engine, p, dt, false, light);
     if (p.health <= 0.02 || p.age > p.lifespan * 1.3) dead.push(p);
   }
   for (const p of dead) killPlant(engine, p);
@@ -366,16 +346,19 @@ export function updatePlants(engine: TerrariumEngine, dt: number): void {
  */
 export function killPlant(engine: TerrariumEngine, p: Plant): void {
   const exposure = p.stressExposure;
+  const shadeExposure = exposure.shade ?? 0;
   const cause: DeathCause =
     p.age > p.lifespan * 0.92 &&
     exposure.senescence >=
-      Math.max(exposure.drought, exposure.waterlogging, exposure.starvation) * 0.6
+      Math.max(exposure.drought, exposure.waterlogging, exposure.starvation, shadeExposure) * 0.6
       ? 'senescence'
-      : exposure.waterlogging >= Math.max(exposure.drought, exposure.starvation)
+      : exposure.waterlogging >= Math.max(exposure.drought, exposure.starvation, shadeExposure)
         ? 'waterlogging'
-        : exposure.drought >= exposure.starvation
+        : exposure.drought >= Math.max(exposure.starvation, shadeExposure)
           ? 'drought'
-          : 'starvation';
+          : shadeExposure > exposure.starvation
+            ? 'shade'
+            : 'starvation';
   engine.ledger.plantDeathsByCause[cause]++;
 
   const distribute = (
@@ -469,7 +452,7 @@ export function killPlant(engine: TerrariumEngine, p: Plant): void {
   p.nutrientStore = 0;
 }
 
-export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fastInit: boolean, shade = 0): void {
+export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fastInit: boolean, light = 0): void {
   p.age += dt;
   const gx = clamp(Math.floor(p.baseX), 0, engine.width - 1);
   const sy = engine.surfaceY[gx];
@@ -567,7 +550,7 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
       (0.3 + p.maturity * 0.9) *
       (0.55 + Math.min(leafArea, 1.2) * 0.45) *
       traits.waterNeed * 1.6 *
-      sun * tempFactor * (0.45 + seasonWarmth * 0.65) *
+      sun * (0.45 + 0.55 * clamp(light, 0, 1)) * tempFactor * (0.45 + seasonWarmth * 0.65) *
       (0.45 + p.health * 0.55) *
       (isAquatic ? 0.35 : 1);
     const waterTarget = 0.55 + traits.waterNeed * 0.55;
@@ -665,13 +648,17 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     const waterStress = Math.max(droughtStress, waterloggingStress);
 
     // ---- Photosynthesis and respiration (carbon/biomass budget) ----
-    const lightAvailable = clamp((engine.params.sunlight / 100) * (1 - shade), 0, 1);
+    // Intercepted light from the canopy field, through a saturating
+    // species response: shade-tolerant species saturate in dim light,
+    // light-demanders keep responding to full sun but starve in shade.
+    const lightAvailable = clamp(light, 0, 1.15);
+    const photoResponse = lightResponse(lightAvailable, traits.shadeTolerance);
     const waterFactor = (0.25 + 0.75 * clamp(bufferRatio, 0, 1)) * (1 - 0.8 * waterStress);
     const nutrientFactor = clamp(p.nutrientBuffer / nutrientTarget, 0, 1);
     const individual = p.scale / plantScaleFor(p.species);
     const biomassCap = traits.biomass * individual * individual * 1.5;
     const grossRate =
-      leafArea * 0.009 * (0.15 + lightAvailable) * (0.25 + waterFactor * 0.75) *
+      leafArea * 0.0115 * (0.06 + photoResponse) * (0.25 + waterFactor * 0.75) *
       (0.35 + nutrientFactor * 0.65) * growthSlider * (0.5 + seasonWarmth * 0.6) *
       clamp(1 - p.biomass / Math.max(0.1, biomassCap), 0.04, 1) * (0.35 + p.health * 0.65);
     const respirationRate = p.biomass * 0.00022 * tempFactor;
@@ -695,12 +682,12 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     p.stressWater = droughtStress;
     p.stressWaterlogging = waterloggingStress;
     p.stressNutrient = clamp((0.42 - nutrientAvail) / 0.42, 0, 1);
-    p.stressLight = clamp((traits.lightNeed - lightAvailable) / Math.max(0.1, traits.lightNeed), 0, 1);
+    p.stressLight = lightStress(lightAvailable, traits.lightNeed, traits.shadeTolerance);
     const ageFrac = p.age / Math.max(1, p.lifespan);
     p.stressAge = clamp((ageFrac - 0.72) / 0.38, 0, 1);
     p.stress = clamp(
-      0.42 * waterStress + 0.3 * p.stressNutrient + 0.14 * p.stressLight + 0.4 * p.stressAge +
-        0.3 * Math.max(waterStress, p.stressNutrient, p.stressAge),
+      0.42 * waterStress + 0.3 * p.stressNutrient + 0.2 * p.stressLight + 0.4 * p.stressAge +
+        0.3 * Math.max(waterStress, p.stressNutrient, p.stressAge, p.stressLight * 0.85),
       0,
       1,
     );
@@ -708,6 +695,7 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     p.stressExposure.waterlogging += p.stressWaterlogging * dt;
     p.stressExposure.starvation += p.stressNutrient * dt;
     p.stressExposure.senescence += p.stressAge * dt;
+    p.stressExposure.shade = (p.stressExposure.shade ?? 0) + p.stressLight * dt;
     if (p.stress > 0.34) {
       p.health -= (p.stress - 0.34) * 0.016 * dt * (p.maturity < 0.15 ? 1.5 : 1);
     } else if (p.stress < 0.2) {
@@ -718,11 +706,11 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     growthFactor = clamp(
       (0.3 + p.waterBuffer * 0.55) * (0.3 + p.nutrientBuffer * 0.55) * sun * growthSlider *
         (1 + 0.42 * clamp(p.fungalSupport || 0, 0, 1) * mycoAct) *
-        (0.2 + p.health * 0.8) * (1 - shade * 0.45) *
+        (0.2 + p.health * 0.8) * (0.3 + 0.7 * photoResponse) *
         (1 - 0.7 * waterStress),
       0.04,
       2.8,
-    );
+    ) * engine.plantGrowthScale;
   }
 
   for (const n of p.nodes) {

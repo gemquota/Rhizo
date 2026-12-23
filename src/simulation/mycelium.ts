@@ -12,7 +12,14 @@ import { clamp, lerp, hash2D, MAX_HYPHAE, MAX_PULSES, MAX_SPORES, MAX_MUSHROOMS,
 import { Material, MushroomVariant, HyphaNode, FungalGenet, Plant } from './types';
 import { SCALE } from './scale';
 
-export function createGenet(engine: TerrariumEngine, colonyId: number, x: number, y: number, initialSteps: number): FungalGenet {
+export function createGenet(
+  engine: TerrariumEngine,
+  colonyId: number,
+  x: number,
+  y: number,
+  initialSteps: number,
+  stage: FungalGenet['stage'] = 'established',
+): FungalGenet {
   // Traits are hashed from seed + colony id: deterministic per world,
   // distinct between genets, and differential success comes from how
   // each trait set matches local soil moisture/organic conditions.
@@ -23,8 +30,12 @@ export function createGenet(engine: TerrariumEngine, colonyId: number, x: number
   const h3 = hash2D(colonyId * 47.9, seedCode * 1.73 + 9.1);
   const h4 = hash2D(colonyId * 71.1, seedCode * 2.39 + 2.8);
   const ci = engine.idx(clamp(Math.floor(x), 0, engine.width - 1), clamp(Math.floor(y), 0, engine.height - 1));
+  // A spore carries only a small founding reserve; an established
+  // colony (preset legacy / snapshot synthesis) starts richer.
   const endowment =
-    0.7 + initialSteps * 0.02 + engine.organic[ci] * 0.65 + engine.moisture[ci] * 0.22;
+    stage === 'spore'
+      ? 0.3 + engine.organic[ci] * 0.28 + engine.moisture[ci] * 0.1
+      : 0.7 + initialSteps * 0.02 + engine.organic[ci] * 0.65 + engine.moisture[ci] * 0.22;
   const genet: FungalGenet = {
     id: colonyId,
     hue: Math.round(26 + h1 * 150),
@@ -32,10 +43,14 @@ export function createGenet(engine: TerrariumEngine, colonyId: number, x: number
     tradeEfficiency: 0.35 + h3 * 0.6,
     moistureOptimum: 0.42 + h4 * 0.42,
     aggressiveness: 0.25 + h1 * 0.65,
+    stage,
+    sporeX: x,
+    sporeY: y,
+    germination: stage === 'established' ? 1 : 0,
     age: 0,
     reserveCarbon: endowment,
-    nutrientPool: 0.08 + engine.nutrients[ci] * 0.12,
-    waterPool: 0.05 + engine.moisture[ci] * 0.1,
+    nutrientPool: stage === 'spore' ? 0.02 + engine.nutrients[ci] * 0.04 : 0.08 + engine.nutrients[ci] * 0.12,
+    waterPool: stage === 'spore' ? 0.02 + engine.moisture[ci] * 0.04 : 0.05 + engine.moisture[ci] * 0.1,
     biomass: 0,
     starvation: 0,
     carbonReceived: 0,
@@ -62,14 +77,29 @@ export function createGenet(engine: TerrariumEngine, colonyId: number, x: number
   return genet;
 }
 
-export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: number, initialSteps = 16): void {
+/** Maximum genets (spores + established) a world carries. */
+export const MAX_GENETS = 28;
+
+/**
+ * Inoculate a fungal spore at a soil cell: a genet with a small founding
+ * reserve and NO hyphae. It germinates only when moisture, organic
+ * matter and (ideally) a host root suit it — see updateSporeGermination.
+ * Presets, the spore brush and mushroom spore rain all start here;
+ * networks are grown, never pre-built.
+ */
+export function spawnFungalSpore(engine: TerrariumEngine, gx: number, gy: number): FungalGenet | null {
+  if (engine.genets.length >= MAX_GENETS) return null;
   const x = clamp(gx, 6, engine.width - 7);
   const sy = engine.surfaceY[Math.round(x)];
   const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.height - 10);
-  if (!engine.isSolid(Math.floor(x), Math.floor(y))) return;
-
+  if (!engine.isSolid(Math.floor(x), Math.floor(y))) return null;
   const colonyId = engine.nextColonyId++;
-  createGenet(engine, colonyId, x, y, initialSteps);
+  return createGenet(engine, colonyId, x, y, 0, 'spore');
+}
+
+/** Founding hyphae for a germinating genet: root node plus arms. */
+function foundingHyphae(engine: TerrariumEngine, genet: FungalGenet, x: number, y: number): void {
+  const colonyId = genet.id;
   const root: HyphaNode = {
     id: engine.nextHyphaId++,
     x,
@@ -87,7 +117,6 @@ export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: num
     anastomosisTargetId: null,
   };
   addHyphaNode(engine, root);
-
   const arms = 4 + (colonyId % 2);
   for (let k = 0; k < arms; k++) {
     const ang = (k / arms) * Math.PI * 2 + (engine.rng.fungi.next() - 0.5) * 0.35;
@@ -110,7 +139,95 @@ export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: num
       anastomosisTargetId: null,
     });
   }
+}
 
+/**
+ * Spore germination. Suitability combines moisture fit to the genet's
+ * optimum, local organic matter, temperature and host-root proximity.
+ * Good sites germinate in ~10-30 sim-seconds alongside the seedlings;
+ * dry/mineral sites wait (spore bank), slowly respiring reserve. While
+ * germinating, the germ tube forages organic matter at the spore cell
+ * into reserve — accounted carbon, not free mass — so the young network
+ * can afford its first hyphae. A fully regressed network returns to
+ * 'dormant' and can re-germinate from its spore bank.
+ */
+export function updateSporeGermination(engine: TerrariumEngine, dt: number): void {
+  const act = engine.params.myceliumActivity / 100;
+  let foragedReserve = 0;
+  let foragedRespired = 0;
+  for (const genet of engine.genets) {
+    if (genet.stage === 'established') continue;
+    genet.age += dt;
+    const gx = clamp(Math.floor(genet.sporeX), 0, engine.width - 1);
+    const gy = clamp(Math.floor(genet.sporeY), 0, engine.height - 1);
+    const ci = engine.idx(gx, gy);
+    const moistureFit = clamp(1 - Math.abs(engine.moisture[ci] - genet.moistureOptimum) * 1.5, 0, 1);
+    const organicFit = clamp(engine.organic[ci] / 0.45, 0, 1);
+    let hostFit = 0.25;
+    for (const plant of engine.plants) {
+      const d = Math.abs(plant.baseX - genet.sporeX);
+      if (d < 34) hostFit = Math.max(hostFit, 1 - d / 40);
+    }
+    const tempFit = clamp(0.35 + (engine.params.temperature / 100) * 0.85, 0.2, 1.15);
+    const suitability = moistureFit * 0.45 + organicFit * 0.3 + hostFit * 0.25;
+
+    if (act <= 0.02) {
+      // Switched off: spores wait, respiring reserve very slowly.
+      const respired = Math.min(genet.reserveCarbon, dt * 0.0004);
+      genet.reserveCarbon -= respired;
+      foragedRespired += respired;
+      continue;
+    }
+    if (suitability > 0.42 && engine.moisture[ci] > 0.22) {
+      genet.stage = 'germinating';
+      genet.germination += dt * act * tempFit * (0.012 + suitability * 0.075);
+      // Germ-tube foraging on local organic matter.
+      const reserveRoom = Math.max(0, 0.9 - genet.reserveCarbon);
+      const consumed = Math.min(
+        engine.organic[ci] * 0.5,
+        reserveRoom / 0.68,
+        dt * 0.006 * act * (0.4 + genet.saprotrophy) * suitability,
+      );
+      if (consumed > 0) {
+        engine.organic[ci] -= consumed;
+        const assimilated = consumed * 0.68;
+        genet.reserveCarbon += assimilated;
+        genet.saprotrophicCarbon += assimilated;
+        foragedReserve += assimilated;
+        foragedRespired += consumed - assimilated;
+      }
+    } else {
+      // Unsuitable: progress stalls/decays, reserve slowly respires.
+      genet.germination = Math.max(0, genet.germination - dt * 0.004);
+      if (genet.germination === 0 && genet.stage === 'germinating') genet.stage = 'spore';
+      const respired = Math.min(genet.reserveCarbon, dt * 0.0007);
+      genet.reserveCarbon -= respired;
+      foragedRespired += respired;
+    }
+    if (genet.germination >= 1) {
+      genet.stage = 'established';
+      genet.germination = 1;
+      genet.starvation = 0;
+      foundingHyphae(engine, genet, genet.sporeX, genet.sporeY);
+      updateMyceliumField(engine);
+    }
+  }
+  if (foragedReserve > 0) engine.recordFluxKey('carbon.fungalSaprotrophy', 'carbon', foragedReserve, 'internal');
+  if (foragedRespired > 0) engine.recordFluxKey('carbon.fungalRespiration', 'carbon', foragedRespired, 'out');
+}
+
+/**
+ * Established-colony spawn with pre-grown hyphae. Retained for tests and
+ * snapshot synthesis; presets/brush/spore-rain use spawnFungalSpore.
+ */
+export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: number, initialSteps = 16): void {
+  const x = clamp(gx, 6, engine.width - 7);
+  const sy = engine.surfaceY[Math.round(x)];
+  const y = clamp(Math.max(sy + 2, gy), sy + 2, engine.height - 10);
+  if (!engine.isSolid(Math.floor(x), Math.floor(y))) return;
+  const colonyId = engine.nextColonyId++;
+  const genet = createGenet(engine, colonyId, x, y, initialSteps);
+  foundingHyphae(engine, genet, x, y);
   for (let s = 0; s < initialSteps; s++) {
     growHyphaeBatch(engine, 0.22, true, colonyId);
   }
@@ -118,6 +235,7 @@ export function spawnMyceliumColony(engine: TerrariumEngine, gx: number, gy: num
 }
 
 export function addHyphaNode(engine: TerrariumEngine, node: HyphaNode): void {
+  if (node.bornAt === undefined) node.bornAt = engine.simTime;
   // Structural carbon is paid from the genet's reserve. Callers gate
   // growth on affordability; founding nodes are covered by the spore
   // endowment. Any shortfall is an accounted import, never free mass.
@@ -574,6 +692,16 @@ export function pruneHyphae(engine: TerrariumEngine, genet: FungalGenet, budget:
     .slice(0, budget);
   if (candidates.length === 0) return;
   const removedIds = new Set(candidates.map((h) => h.id));
+  // Render-only ghosts so regression shrinks/fades instead of vanishing.
+  for (const h of candidates) {
+    const parent = h.parentId !== null ? engine.hyphaMap.get(h.parentId) : undefined;
+    if (!parent || engine.hyphaGhosts.length >= 420) continue;
+    engine.hyphaGhosts.push({
+      x1: parent.x, y1: parent.y, x2: h.x, y2: h.y,
+      hue: genet.hue, thickness: h.thickness,
+      startedAt: engine.simTime, expiresAt: engine.simTime + 1.6,
+    });
+  }
   const nodesBefore = Math.max(1, genet.nodeCount);
   let carbonReturned = 0;
   let carbonRespired = 0;
@@ -625,6 +753,12 @@ export function pruneHyphae(engine: TerrariumEngine, genet: FungalGenet, budget:
   genet.nodeCount = Math.max(0, genet.nodeCount - candidates.length);
   genet.biomass = genet.nodeCount * HYPHA_CARBON;
   genet.hyphaeRegressed += candidates.length;
+  if (genet.nodeCount === 0 && genet.stage === 'established') {
+    // Fully regressed: back to the spore bank, able to re-germinate.
+    genet.stage = 'dormant';
+    genet.germination = 0.35;
+    genet.starvation = 0;
+  }
   if (carbonReturned > 0) engine.recordFluxKey('carbon.fungalRegression', 'carbon', carbonReturned, 'internal');
   if (carbonRespired > 0) engine.recordFluxKey('carbon.fungalRespiration', 'carbon', carbonRespired, 'out');
   if (nutrientsReturned > 0) engine.recordFluxKey('nutrients.fungalRegression', 'nutrients', nutrientsReturned, 'internal');
@@ -633,6 +767,11 @@ export function pruneHyphae(engine: TerrariumEngine, genet: FungalGenet, budget:
 
 export function updateMycelium(engine: TerrariumEngine, dt: number): void {
   const act = engine.params.myceliumActivity / 100;
+  // Prune expired render-only hypha ghosts (deterministic: simTime only).
+  if (engine.hyphaGhosts.length > 0) {
+    engine.hyphaGhosts = engine.hyphaGhosts.filter((g) => g.expiresAt > engine.simTime);
+  }
+  updateSporeGermination(engine, dt);
   engine.fungalEconomyTimer += dt;
   if (engine.fungalEconomyTimer >= 0.7) {
     updateFungalEconomy(engine, engine.fungalEconomyTimer);
@@ -702,6 +841,7 @@ export function updateMycelium(engine: TerrariumEngine, dt: number): void {
     // its maintenance floor (and not starving) can build a fruiting body.
     if (
       !sampleGenet ||
+      sampleGenet.stage !== 'established' ||
       sampleGenet.starvation > 0.3 ||
       sampleGenet.reserveCarbon < FRUITING_RESERVE_FLOOR + MUSHROOM_CARBON + sampleGenet.nodeCount * 0.0006
     ) {
@@ -784,9 +924,16 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
   }
 
   const anastProb = (engine.params.anastomosisRate / 100) * 0.58;
+  const establishedGenets = engine.genets.reduce(
+    (sum, g) => sum + (g.stage === 'established' ? 1 : 0),
+    0,
+  );
   const limit = fastInit
     ? Math.min(tips.length, 20)
-    : Math.min(tips.length, Math.max(1, Math.round(dt * 18)));
+    : Math.min(
+        tips.length,
+        Math.max(2, Math.round(dt * 18 * (1 + Math.min(6, establishedGenets) * 0.45))),
+      );
   const genetMap = new Map(engine.genets.map((g) => [g.id, g]));
 
   for (let k = 0; k < limit; k++) {
@@ -798,7 +945,7 @@ export function growHyphaeBatch(engine: TerrariumEngine, dt: number, fastInit: b
     // Growth is paid from reserve and soft-capped by what the genet's
     // income/territory can support, so networks equilibrate below the
     // hard node cap instead of exploding to it everywhere.
-    const reserveFloor = fastInit ? 0.25 : 0.18 + genet.nodeCount * 0.00055;
+    const reserveFloor = fastInit ? 0.25 : genet.nodeCount < 140 ? 0.05 + genet.nodeCount * 0.0004 : 0.18 + genet.nodeCount * 0.00055;
     if (genet.reserveCarbon < HYPHA_CARBON + reserveFloor) continue;
     const capacity =
       150 + genet.saprotrophy * 130 + genet.linkedPlants * 4 + genet.reserveCarbon * 22;

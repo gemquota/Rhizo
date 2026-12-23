@@ -7,6 +7,7 @@
  */
 import type { TerrariumEngine } from './engine';
 import { hash2D } from './constants';
+import { ghostRemaining, hyphaGrowthProgress } from './smoothing';
 import { Material, ViewLayer } from './types';
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -157,15 +158,31 @@ export function drawSurfaceWater(
   ctx.restore();
 }
 
-export function drawSoilSurfaceEdge(ctx: CanvasRenderingContext2D, engine: TerrariumEngine, sx: number, sy: number, layer: ViewLayer): void {
+export function drawSoilSurfaceEdge(
+  ctx: CanvasRenderingContext2D,
+  engine: TerrariumEngine,
+  sx: number,
+  sy: number,
+  layer: ViewLayer,
+  profile?: Float32Array,
+): void {
+  // Smoothed contour (tranche 6): quadratic spline through the midpoints
+  // of the slope-aware smoothed surface profile, so gentle slopes and
+  // erosion/sediment cell flips interpolate between columns instead of
+  // stepping. Flat terrain stays exactly flat; cliffs stay sharp (the
+  // profile itself is cliff-preserving, see smoothing.ts). Probe and
+  // brushes still map to true grid cells — this is render-only.
+  const heights = profile ?? engine.surfaceY;
+  const n = engine.width;
   ctx.save();
   ctx.beginPath();
-  for (let x = 0; x < engine.width; x++) {
-    const px = (x + 0.5) * sx;
-    const py = engine.surfaceY[x] * sy;
-    if (x === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  ctx.moveTo(0.5 * sx, heights[0] * sy);
+  for (let x = 0; x < n - 1; x++) {
+    const midX = (x + 1) * sx;
+    const midY = ((heights[x] + heights[x + 1]) * 0.5) * sy;
+    ctx.quadraticCurveTo((x + 0.5) * sx, heights[x] * sy, midX, midY);
   }
+  ctx.lineTo((n - 0.5) * sx, heights[n - 1] * sy);
   ctx.strokeStyle = layer === 'mycelium' ? 'rgba(145, 165, 135, 0.25)' : 'rgba(196, 180, 146, 0.26)';
   ctx.lineWidth = 1.0;
   ctx.stroke();
@@ -254,52 +271,86 @@ export function drawMycelium(ctx: CanvasRenderingContext2D, engine: TerrariumEng
   // Subtle per-genet hue so competing territories read as distinct
   // individuals in the mycelium layer without turning natural view neon.
   const hueByGenet = new Map(engine.genets.map((g) => [g.id, g.hue]));
+  // Smooth growth (tranche 6): each segment is drawn at partial length,
+  // easing from its parent to full length over ~0.9 sim-seconds, with
+  // render alpha interpolating within the current fixed step so tips
+  // extend continuously instead of popping in whole on growth ticks.
+  // Render-only: sim state, snapshots and determinism are untouched.
+  const alpha = engine.renderAlpha();
+  const simTime = engine.simTime;
   ctx.save();
   ctx.lineCap = 'round';
+
+  // Fading ghosts of regressed/severed hyphae: shrink toward the parent
+  // endpoint and fade out rather than vanishing in one frame.
+  for (const ghost of engine.hyphaGhosts) {
+    const remaining = ghostRemaining(ghost.startedAt, ghost.expiresAt, simTime, alpha);
+    if (remaining <= 0) continue;
+    const tipX = lerp(ghost.x1, ghost.x2, remaining);
+    const tipY = lerp(ghost.y1, ghost.y2, remaining);
+    ctx.beginPath();
+    ctx.moveTo(ghost.x1 * sx, ghost.y1 * sy);
+    ctx.lineTo(tipX * sx, tipY * sy);
+    ctx.lineWidth = Math.max(0.3, ghost.thickness * remaining * (spotlight ? 1.0 : 0.75));
+    ctx.strokeStyle = `hsla(${ghost.hue}, ${spotlight ? 44 : 30}%, 70%, ${(spotlight ? 0.55 : 0.38) * remaining})`;
+    ctx.stroke();
+  }
+
   for (const h of engine.hyphae) {
+    const progress = hyphaGrowthProgress(h.bornAt, simTime, alpha);
+    // Drawn tip position: parent → node interpolated by growth progress.
+    let tipX = h.x;
+    let tipY = h.y;
     if (h.parentId !== null) {
       const parent = engine.hyphaMap.get(h.parentId);
       if (parent) {
-        ctx.beginPath();
-        ctx.moveTo(parent.x * sx, parent.y * sy);
-        ctx.quadraticCurveTo(
-          ((parent.x + h.x) * 0.5 + (hash2D(h.id, 3.3) - 0.5) * 1.4) * sx,
-          ((parent.y + h.y) * 0.5 + (hash2D(h.id, 7.1) - 0.5) * 1.1) * sy,
-          h.x * sx,
-          h.y * sy,
-        );
-        const phaseWeight = h.phase === 'Rhizomorph' ? 1.38 : h.phase === 'Mycorrhizal' ? 1.25 : h.phase === 'Germ' ? 0.65 : 1.0;
-        const alpha = spotlight ? Math.min(0.96, 0.35 + h.energy * 0.6) : Math.min(0.78, 0.22 + h.energy * 0.44);
-        ctx.lineWidth = Math.max(0.55, h.thickness * phaseWeight * (spotlight ? 1.15 : 0.82));
-        const hue = hueByGenet.get(h.colonyId) ?? 44;
-        const saturation = spotlight ? 52 : 34;
-        const lightness =
-          h.phase === 'Mycorrhizal' || h.dockedPlantId
-            ? 76
-            : h.phase === 'Rhizomorph'
-              ? 72
-              : h.phase === 'Germ'
-                ? 68
-                : 70;
-        ctx.strokeStyle = `hsla(${hue}, ${saturation}%, ${lightness}%, ${alpha})`;
-        ctx.stroke();
+        tipX = lerp(parent.x, h.x, progress);
+        tipY = lerp(parent.y, h.y, progress);
+        if (progress > 0.01) {
+          ctx.beginPath();
+          ctx.moveTo(parent.x * sx, parent.y * sy);
+          ctx.quadraticCurveTo(
+            lerp(parent.x, (parent.x + h.x) * 0.5 + (hash2D(h.id, 3.3) - 0.5) * 1.4, progress) * sx,
+            lerp(parent.y, (parent.y + h.y) * 0.5 + (hash2D(h.id, 7.1) - 0.5) * 1.1, progress) * sy,
+            tipX * sx,
+            tipY * sy,
+          );
+          const phaseWeight = h.phase === 'Rhizomorph' ? 1.38 : h.phase === 'Mycorrhizal' ? 1.25 : h.phase === 'Germ' ? 0.65 : 1.0;
+          const baseAlpha = spotlight ? Math.min(0.96, 0.35 + h.energy * 0.6) : Math.min(0.78, 0.22 + h.energy * 0.44);
+          // Fade and thicken in as the segment extends.
+          const segAlpha = baseAlpha * (0.25 + 0.75 * progress);
+          ctx.lineWidth = Math.max(0.3, h.thickness * phaseWeight * (spotlight ? 1.15 : 0.82) * (0.45 + 0.55 * progress));
+          const hue = hueByGenet.get(h.colonyId) ?? 44;
+          const saturation = spotlight ? 52 : 34;
+          const lightness =
+            h.phase === 'Mycorrhizal' || h.dockedPlantId
+              ? 76
+              : h.phase === 'Rhizomorph'
+                ? 72
+                : h.phase === 'Germ'
+                  ? 68
+                  : 70;
+          ctx.strokeStyle = `hsla(${hue}, ${saturation}%, ${lightness}%, ${segAlpha})`;
+          ctx.stroke();
+        }
       }
     }
-    if (h.anastomosisTargetId !== null) {
+    if (h.anastomosisTargetId !== null && progress > 0.5) {
       const target = engine.hyphaMap.get(h.anastomosisTargetId);
       if (target) {
+        const fade = (progress - 0.5) * 2;
         ctx.beginPath();
         ctx.moveTo(h.x * sx, h.y * sy);
         ctx.lineTo(target.x * sx, target.y * sy);
         ctx.lineWidth = spotlight ? 0.85 : 0.55;
-        ctx.strokeStyle = spotlight ? 'rgba(220, 212, 180, 0.46)' : 'rgba(222, 214, 188, 0.28)';
+        ctx.strokeStyle = spotlight ? `rgba(220, 212, 180, ${0.46 * fade})` : `rgba(222, 214, 188, ${0.28 * fade})`;
         ctx.stroke();
       }
     }
-    if (h.isTip) {
+    if (h.isTip && progress > 0.05) {
       ctx.fillStyle = spotlight ? 'rgba(255, 240, 196, 0.85)' : 'rgba(242, 232, 204, 0.5)';
       ctx.beginPath();
-      ctx.arc(h.x * sx, h.y * sy, spotlight ? 1.4 : 0.85, 0, Math.PI * 2);
+      ctx.arc(tipX * sx, tipY * sy, (spotlight ? 1.4 : 0.85) * (0.5 + 0.5 * progress), 0, Math.PI * 2);
       ctx.fill();
     }
   }

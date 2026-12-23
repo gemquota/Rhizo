@@ -12,7 +12,8 @@ import { clamp, lerp, hash2D, valueNoise1D, MUSHROOM_CARBON, TREE_SPECIES_SET, S
 import { Material, PresetId, presetParams, WormSpecies, WormStage } from './types';
 import { createRngStreams, normaliseSeed } from './rng';
 import { SCALE, plantScaleFor } from './scale';
-import { spawnMushroom, updateMyceliumField } from './mycelium';
+import { updateMyceliumField } from './mycelium';
+import { updateLightField } from './light';
 
 export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: string = engine.seed): void {
   engine.preset = preset;
@@ -80,10 +81,13 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 };
-    } else if (!Number.isFinite(plant.stressExposure.waterlogging)) {
-      plant.stressExposure.waterlogging = 0;
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 };
+    } else {
+      if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
+      if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
     }
+    plant.interceptedLight = Number.isFinite(plant.interceptedLight) ? plant.interceptedLight : 0;
+    plant.canopyHeight = Number.isFinite(plant.canopyHeight) ? plant.canopyHeight : 0;
     plant.nutrientTarget = Number.isFinite(plant.nutrientTarget) ? plant.nutrientTarget : 0.75;
     plant.fungalSupport = Number.isFinite(plant.fungalSupport) ? plant.fungalSupport : 0;
     plant.fungalCarbonPaid = Number.isFinite(plant.fungalCarbonPaid) ? plant.fungalCarbonPaid : 0;
@@ -280,12 +284,13 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       }
     }
 
-    // Rich mycelium super-colonies on both banks and under the pond margin
-    engine.spawnMyceliumColony(36, engine.surfaceY[36] + 7, 36);
-    engine.spawnMyceliumColony(82, engine.surfaceY[82] + 8, 34);
-    engine.spawnMyceliumColony(152, engine.surfaceY[152] + 10, 26);
-    engine.spawnMyceliumColony(224, engine.surfaceY[224] + 8, 36);
-    engine.spawnMyceliumColony(282, engine.surfaceY[282] + 7, 32);
+    // Fungal spores on both banks and under the pond margin: networks
+    // germinate and grow alongside the seedlings, never pre-built.
+    engine.spawnFungalSpore(36, engine.surfaceY[36] + 7);
+    engine.spawnFungalSpore(82, engine.surfaceY[82] + 8);
+    engine.spawnFungalSpore(152, engine.surfaceY[152] + 10);
+    engine.spawnFungalSpore(224, engine.surfaceY[224] + 8);
+    engine.spawnFungalSpore(282, engine.surfaceY[282] + 7);
 
     // Diverse trees across the panorama with 4 distinct branching morphologies!
     engine.spawnPlant(28, 'pine', seedlingGrowth(0.72), 1.18);
@@ -333,13 +338,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.88), 1.0);
     }
 
-    // Diverse woodland fungi (including bracket shelf fungi on oak/pine!)
-    spawnMushroom(engine, 42, engine.surfaceY[42], 1, 'amanita', 0.88);
-    spawnMushroom(engine, 74, engine.surfaceY[74], 2, 'chanterelle', 0.9);
-    spawnMushroom(engine, 84, engine.surfaceY[84], 2, 'coral', 0.82);
-    spawnMushroom(engine, 228, engine.surfaceY[228], 4, 'morel', 0.86);
-    spawnMushroom(engine, 284, engine.surfaceY[284], 5, 'bonnet', 0.84);
-    spawnBracketFungiForTrees(engine);
+    // No fruiting bodies at load: mushrooms fruit from established
+    // networks once genets hold a reserve surplus.
 
     // Rich multi-trophic fauna
     engine.spawnWormSpecies(34, engine.surfaceY[34] + 12, 'nightcrawler', 'Clitellate');
@@ -400,9 +400,9 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
 
     seedStarterRain(engine, 180);
   } else if (preset === 'terrace') {
-    engine.spawnMyceliumColony(76, engine.surfaceY[76] + 7, 26);
-    engine.spawnMyceliumColony(158, engine.surfaceY[158] + 8, 28);
-    engine.spawnMyceliumColony(242, engine.surfaceY[242] + 8, 26);
+    engine.spawnFungalSpore(76, engine.surfaceY[76] + 7);
+    engine.spawnFungalSpore(158, engine.surfaceY[158] + 8);
+    engine.spawnFungalSpore(242, engine.surfaceY[242] + 8);
     engine.spawnPlant(38, 'pine', seedlingGrowth(0.56), 1.0);
     engine.spawnPlant(92, 'birch', seedlingGrowth(0.6), 1.02);
     engine.spawnPlant(164, 'oak', seedlingGrowth(0.54), 1.08);
@@ -417,7 +417,6 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     for (const mx of [62, 118, 184, 240]) {
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.85), 1.0);
     }
-    spawnMushroom(engine, 162, engine.surfaceY[162], 2, 'chanterelle', 0.82);
     engine.spawnWormSpecies(82, engine.surfaceY[82] + 9, 'nightcrawler', 'Clitellate');
     engine.spawnWormSpecies(166, engine.surfaceY[166] + 6, 'red_wiggler', 'Clitellate');
     engine.spawnWormSpecies(244, engine.surfaceY[244] + 4, 'pot_worm', 'Adult');
@@ -441,7 +440,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       }
     }
     for (const cx of [32, 82, 132, 244, 288]) {
-      engine.spawnMyceliumColony(cx, engine.surfaceY[cx] + 8, 48);
+      engine.spawnFungalSpore(cx, engine.surfaceY[cx] + 8);
     }
     engine.spawnPlant(26, 'pine', seedlingGrowth(0.9), 1.32);
     engine.spawnPlant(58, 'oak', seedlingGrowth(0.92), 1.36);
@@ -469,13 +468,6 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     for (const mx of [22, 62, 98, 134, 258, 288]) {
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.95), 1.0);
     }
-    spawnMushroom(engine, 44, engine.surfaceY[44], 1, 'amanita', 0.95);
-    spawnMushroom(engine, 76, engine.surfaceY[76], 2, 'chanterelle', 0.92);
-    spawnMushroom(engine, 80, engine.surfaceY[80], 2, 'coral', 0.86);
-    spawnMushroom(engine, 136, engine.surfaceY[136], 3, 'morel', 0.92);
-    spawnMushroom(engine, 262, engine.surfaceY[262], 4, 'amanita', 0.88);
-    spawnMushroom(engine, 290, engine.surfaceY[290], 5, 'bonnet', 0.92);
-    spawnBracketFungiForTrees(engine);
 
     engine.spawnWormSpecies(28, engine.surfaceY[28] + 12, 'nightcrawler', 'Clitellate');
     engine.spawnWormSpecies(64, engine.surfaceY[64] + 13, 'nightcrawler', 'Adult');
@@ -525,9 +517,9 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     // first flood event rises at t=10s of the 60s cycle.
     engine.surfaceWater.fill(1.6);
 
-    // Mycelium colonies through the thin rich layer, under the trees.
+    // Fungal spores through the thin rich layer, under the tree seedlings.
     for (const cx of [40, 96, 152, 208, 264, 300]) {
-      engine.spawnMyceliumColony(cx, engine.surfaceY[cx] + 4, 40);
+      engine.spawnFungalSpore(cx, engine.surfaceY[cx] + 4);
     }
 
     // Every tree type, two of each as seedlings, spaced ~30 cells
@@ -571,13 +563,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.spawnPlant(mx, 'moss', seedlingGrowth(0.92), 1.0);
     }
 
-    // Fungi. Bracket shelves only form once trees mature, so none yet.
-    spawnMushroom(engine, 46, engine.surfaceY[46], 1, 'amanita', 0.9);
-    spawnMushroom(engine, 88, engine.surfaceY[88], 2, 'chanterelle', 0.9);
-    spawnMushroom(engine, 146, engine.surfaceY[146], 3, 'coral', 0.85);
-    spawnMushroom(engine, 208, engine.surfaceY[208], 4, 'morel', 0.88);
-    spawnMushroom(engine, 266, engine.surfaceY[266], 5, 'bonnet', 0.86);
-    spawnBracketFungiForTrees(engine);
+    // No fruiting bodies at load (see Basin note).
 
     // Floodplain fauna (worm population topped up by seedWormPopulation).
     engine.spawnFlatworm(178, engine.surfaceY[178] + 5);
@@ -620,6 +606,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
 
   seedWormPopulation(engine, preset);
   updateMyceliumField(engine);
+  updateLightField(engine);
   // Everything the preset injected is initial storage, not a flux.
   engine.resetLedger();
 }

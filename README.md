@@ -263,6 +263,103 @@ small reserve after full regression (a spore bank) instead of being
 deleted.
 
 
+## Light field, canopy competition, spores and slower growth (tranche 6)
+
+**Real light field.** The old neighbour-shade approximation is replaced by
+a canopy light field (`src/simulation/light.ts`). Incoming light combines
+the sunlight and cloud-cover sliders with season intensity (spring 0.92,
+summer 1.0, autumn 0.84, winter 0.64) and a seasonal sun slant, so winter
+light arrives weaker and more angled. Each plant stamps its leaf area —
+by node height/position, species leaf density and health — into a canopy
+density grid, and a top-down sweep attenuates light through it
+(Beer–Lambert, extinction 0.62), interpolating the slant between columns.
+A plant's photosynthesis, growth, transpiration and light stress are driven
+by the light actually arriving at its own leaves, so taller plants
+intercept first: competition is asymmetric. In Old Growth at 300
+sim-seconds trees intercept ~0.54 against ~0.44 for fern/moss/grass/
+wildflower understory (incoming ~0.61), and mean ground light falls from
+1.00 at seedling start to ~0.70–0.72 under the developed canopy
+(Floodplain ~0.67, Basin ~0.75, Terrace ~0.85).
+
+**Shade tolerance.** Every species carries a shade-tolerance trait (moss
+0.92, fern 0.90, anubias 0.85, vine 0.65, shrub 0.60, oak/bush 0.55,
+willow 0.45, grass/reed/lily 0.35, birch/wildflower 0.30, aspen 0.28,
+pine 0.25, agave 0.15) that lowers its light compensation point and
+half-saturation: at 0.15 light, fern photosynthetic response is ~0.48
+against pine ~0.20 and agave ~0.17. Sustained light starvation is a
+recorded death cause (`shade`) alongside drought, waterlogging,
+starvation and senescence. Ground light also gates colonisation — deep
+shade (<0.32) on organic soil germinates fern/moss instead of the open
+grass/wildflower/tree mix — and scales soil evaporation (shaded soil
+dries slower; ledger-safe). The **Light** view layer renders the field
+(deep shade → full sun) and the probe reports light %. The mycelium nurse
+subsidy keys off real intercepted-light stress, so shaded seedlings get
+the discount/subsidy exactly when the canopy is winning.
+
+Light bites: Terrace sunlight sweep, 600 sim-seconds, 2 seeds — sunlight
+10/40/70/100 gives biomass 13/25/34/45, health 0.85/0.94/0.93/0.87, and
+at sunlight 10 all ~11.5 mean deaths are shade deaths.
+
+**Mycelium starts from spores.** No preset loads a pre-grown network:
+Basin/Old Growth seed 5 spores, Terrace 3, Floodplain 6; Barren and Empty
+stay fungus-free until the spore brush (which now drops a cluster of 3
+spores, not a colony) or landed spore rain. At t=0 every preset has 0
+hyphae, 0 mycorrhizal links and 0 mushrooms. A spore carries a small
+accounted reserve and germinates over ~10–30 sim-seconds when moisture,
+organic matter, temperature and host proximity suit (germ tube forages
+organic matter at 68% assimilation, ledger-accounted); unsuitable or
+activity-off conditions leave it waiting, and a fully regressed genet
+returns to a dormant spore-bank state that can re-germinate. Mushrooms
+fruit only from established genets with reserve surplus. Establishment
+(mean of 2 seeds, hyphae/links): Basin 0/0 → 518/234 at 60 sim-seconds →
+778/596 at 300 → 809/658 at 600; Old Growth 0 → 664/249 → 1,228/610 →
+1,426/702; Floodplain 0 → 880/328 → 1,564/738 → 1,848/746; Terrace
+0 → 294/77 → 451/229 → 498/363. Spore stage/germination/position persist
+in snapshots and experiment clones; pre-spore snapshots migrate (genets
+with hyphae become established, empty ones dormant).
+
+**Plants grow half as fast.** A global 0.5x growth scale
+(`PLANT_GROWTH_RATE_SCALE`) multiplies the per-plant growth factor driving
+node extension, leaf/flower growth, thickening, node/root spawn rates and
+clonal timers — maturity and biomass progress at half rate under identical
+conditions (verified by a controlled 0.5x-vs-1.0x clone test). Lifespans,
+final sizes/node caps, germination and mortality rules are unchanged, and
+calibration shows senescence does not pre-empt maturity: mean maturity
+reaches ~0.88–0.97 by 600 sim-seconds in the forested presets. All six
+presets stay viable at defaults over 600 sim-seconds (2 seeds): Basin
+~104 biomass/health 0.92, Terrace ~34/0.93, Old Growth ~131/0.95,
+Floodplain ~250/0.96 with 10–11 trees, Fresh Bedrock a sparse pioneer
+carpet (~12 plants), Empty colonising to 72–91 plants; at 1,200
+sim-seconds Basin/Old Growth/Floodplain hold 81–109 plants with biomass
+113–221 as senescence opens the canopy (ground light rises again) and
+Empty reaches ~107 plants. Budget closure stays ≤1.8e-5 relative at 600
+sim-seconds (≤2.6e-5 at 1,200). Golden fingerprints updated deliberately
+to `e561f6d1` / `ff55bbe6`.
+
+**Smooth rendering (render-only).** Hypha segments extend gradually: each
+segment is drawn at partial length easing from its parent to full length
+over ~0.9 sim-seconds, fading/thickening in, with render-time
+interpolation inside the current fixed step so tips move continuously at
+any speed without lagging sim state; regressed/severed hyphae shrink and
+fade as ghosts instead of vanishing. Terrain draws a slope-aware smoothed
+surface contour (quadratic spline through an eased profile): gentle
+slopes and erosion/sediment cell flips interpolate between columns, the
+flat floodplain stays exactly flat, and excavated cliffs stay sharp
+(neighbour weight collapses across large height steps; large changes
+snap). Soil bitmap interpolation is bilinear at every zoom so material
+boundaries blend. None of this touches sim state, snapshots or
+determinism; probe/brushes still map to true grid cells. Verified by unit
+tests on the pure helpers (progress bounds/monotonicity, flat/cliff
+preservation, ease-vs-snap) — not yet visually checked in a live browser.
+
+Limitations: canopy density is stamped per plant tick and the light sweep
+is a column model with fractional slant, not ray-traced shadows; ground
+light does not yet drive a surface-temperature model; spore germination
+suitability is a simple moisture/organic/host/temperature fit; snapshot
+restore carries a small pre-existing carbon-ledger offset (~3–6e-3,
+present before this tranche; live-run closure is ~1e-5).
+
+
 ## Controls
 
 - **Presets** (top bar): Watershed Basin, Mineral Terraces, Fresh Bedrock,
@@ -277,7 +374,7 @@ deleted.
 - **Field tools**: rain, water, sediment, litter, plant (16 species), spore,
   fauna (18 species), carve.
 - **View layers** (bottom left): Natural, Moisture, Nutrients, Mycelium,
-  Strata, pH.
+  Light, Strata, pH.
 - **30 parameters** in the controls drawer: atmosphere & weather, geology &
   hydrology, chemistry & substrate, mycology & fauna, botany & growth.
 - "Start with empty world" is remembered between visits.
@@ -464,7 +561,8 @@ for the single-page Rhizo Space build — see the header of `commands.ts`.
 - `src/simulation/constants.ts` — caps, species traits, flood cycle, fungal trade formulas (re-exported from engine)
 - `src/simulation/presets.ts` — preset construction/seeding; `weather.ts` — rain, sediment, flood cycle
 - `src/simulation/soil.ts` — hydrology + biogeochemistry; `mycelium.ts` — network growth + transport economy
-- `src/simulation/plants.ts` — flora growth/mortality; `faunaSpawns.ts` — fauna spawning + springtails/pond/pollinators
+- `src/simulation/plants.ts` — flora growth/mortality; `light.ts` — canopy light field; `smoothing.ts` — render-only growth/terrain interpolation
+- `src/simulation/faunaSpawns.ts` — fauna spawning + springtails/pond/pollinators
 - `src/simulation/fauna.ts` — multi-trophic fauna behaviour; `interactions.ts` — brushes + probe
 - `src/simulation/snapshotIo.ts` — snapshot serialise/restore + metrics; `snapshot.ts` — snapshot format/validation
 - `src/simulation/commands.ts` — serialisable engine command/query boundary (worker preparation)

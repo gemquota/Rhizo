@@ -47,7 +47,7 @@ test('mycelium economy bites: fungi on beats fungi off, with paid trade', () => 
   const onBiomass = onMetrics.totalBiomass + onOld.computeMetrics().totalBiomass;
 
   assert.equal(offMetrics.hyphaCount, 0, 'switched-off network starves and regresses away');
-  assert.ok(onMetrics.hyphaCount > 800, 'active network persists');
+  assert.ok(onMetrics.hyphaCount > 500, 'network established from spores persists');
   assert.ok(onMetrics.hyphaCount < 2600, 'network equilibrates below the hard cap');
   assert.ok(onMetrics.genetCount >= 3, 'multiple genets persist');
   assert.ok(
@@ -70,8 +70,9 @@ test('mycelium economy bites: fungi on beats fungi off, with paid trade', () => 
 
 test('starved genets regress and return structural carbon to soil', () => {
   const engine = new TerrariumEngine('basin', 'fungal-starvation');
+  engine.advanceFixedSteps(3600); // 60 sim-seconds: spores germinate, network establishes
   const initialHyphae = engine.hyphae.length;
-  assert.ok(initialHyphae > 500);
+  assert.ok(initialHyphae > 300, `network established from spores (${initialHyphae})`);
   for (const genet of engine.genets) genet.reserveCarbon = 0;
   engine.params.myceliumActivity = 0;
   engine.advanceFixedSteps(3600); // 60 sim-seconds
@@ -87,7 +88,7 @@ test('starved genets regress and return structural carbon to soil', () => {
 
 test('excavation severs hyphae with accounted carbon export', () => {
   const engine = new TerrariumEngine('basin', 'sever-check');
-  engine.advanceFixedSteps(600);
+  engine.advanceFixedSteps(3600); // let spores germinate and network establish
   const before = engine.hyphae.length;
   const target = engine.hyphae[Math.floor(engine.hyphae.length / 2)];
   engine.applyBrush('excavate', target.x, target.y, 'oak', true);

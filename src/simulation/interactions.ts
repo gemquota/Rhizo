@@ -123,6 +123,14 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     if (severed.length > 0) {
       const severedIds = new Set(severed.map((h) => h.id));
       for (const h of severed) {
+        const parent = h.parentId !== null ? engine.hyphaMap.get(h.parentId) : undefined;
+        if (parent && engine.hyphaGhosts.length < 420) {
+          engine.hyphaGhosts.push({
+            x1: parent.x, y1: parent.y, x2: h.x, y2: h.y,
+            hue: engine.genetById(h.colonyId)?.hue ?? 44, thickness: h.thickness,
+            startedAt: engine.simTime, expiresAt: engine.simTime + 1.2,
+          });
+        }
         removedCarbon += HYPHA_CARBON;
         if (h.dockedPlantId !== null) engine.dockedHyphaCount--;
         const genet = engine.genetById(h.colonyId);
@@ -168,7 +176,11 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     engine.solidCells = engine.countSolidCells();
     engine.soilDirty = true;
   } else if (tool === 'spore' && isClick) {
-    engine.spawnMyceliumColony(cx, Math.max(engine.surfaceY[cx] + 3, cy), 18);
+    // Spore brush inoculates spores, not a pre-grown network: each
+    // click drops a small cluster that germinates if conditions suit.
+    for (const dx of [-7, 0, 7]) {
+      engine.spawnFungalSpore(cx + dx, Math.max(engine.surfaceY[cx] + 3, cy));
+    }
     engine.soilDirty = true;
   } else if (tool === 'worm' && isClick) {
     engine.spawnWorm(cx, Math.max(engine.surfaceY[cx] + 3, cy));
@@ -200,5 +212,6 @@ export function probeAt(engine: TerrariumEngine, gx: number, gy: number): ProbeR
     ph: Math.round(engine.phField[i] * 10) / 10,
     oxygen: Math.round(engine.oxygenField[i] * 100),
     burrow: Math.round(engine.burrowField[i] * 100),
+    light: Math.round(engine.lightField[i] * 100),
   };
 }

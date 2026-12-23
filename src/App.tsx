@@ -36,6 +36,7 @@ const LAYERS: Array<{ id: ViewLayer; label: string }> = [
   { id: 'mycelium', label: 'Mycelium' },
   { id: 'strata', label: 'Strata' },
   { id: 'ph', label: 'pH' },
+  { id: 'light', label: 'Light' },
 ];
 
 const LAYER_LEGENDS: Record<
@@ -66,6 +67,11 @@ const LAYER_LEGENDS: Record<
     left: 'Acidic 4.5',
     right: 'Alkaline 8.5',
     gradient: 'linear-gradient(90deg, #c66640 0%, #72a86c 50%, #4886c6 100%)',
+  },
+  light: {
+    left: 'Deep shade',
+    right: 'Full sun',
+    gradient: 'linear-gradient(90deg, #14202e 0%, #3d6b4f 55%, #f2d06b 100%)',
   },
 };
 
@@ -99,6 +105,9 @@ const INITIAL_METRICS: SimMetrics = {
   mycorrhizalLinks: 0,
   mushroomCount: 0,
   genetCount: 0,
+  sporeCount: 0,
+  avgGroundLight: 1,
+  incomingLight: 0,
   fungalBiomass: 0,
   fungalReserve: 0,
   fungalNutrientPool: 0,
@@ -142,7 +151,7 @@ const INITIAL_METRICS: SimMetrics = {
   },
   budgetFluxes: {},
   plantDeaths: 0,
-  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 },
+  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 },
   avgPlantHealth: 1,
   totalBiomass: 0,
 };
@@ -1236,6 +1245,8 @@ export default function App() {
             <span className="text-right font-mono tabular-nums text-[#d8cf9c]">{probe.ph.toFixed(1)}</span>
             <span className="text-[#8e978e]">Oxygen</span>
             <span className="text-right font-mono tabular-nums text-[#94d4c6]">{probe.oxygen}%</span>
+            <span className="text-[#8e978e]">Light</span>
+            <span className="text-right font-mono tabular-nums text-[#f2d06b]">{probe.light}%</span>
             <span className="text-[#8e978e]">Compaction</span>
             <span className="text-right font-mono tabular-nums text-[#c5c4bc]">{probe.compaction}%</span>
             <span className="text-[#8e978e]">Burrow</span>

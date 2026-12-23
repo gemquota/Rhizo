@@ -16,7 +16,7 @@ export const MATERIAL_LABELS: Record<Material, string> = {
   [Material.Litter]: 'Leaf Litter',
 };
 
-export type ViewLayer = 'natural' | 'moisture' | 'nutrients' | 'mycelium' | 'strata' | 'ph';
+export type ViewLayer = 'natural' | 'moisture' | 'nutrients' | 'mycelium' | 'strata' | 'ph' | 'light';
 
 export type BrushTool =
   | 'inspect'
@@ -342,6 +342,19 @@ export interface HyphaNode {
   phase: HyphaPhase;
   dockedPlantId: number | null;
   anastomosisTargetId: number | null;
+  /** Sim time the segment was created; renderer interpolates tip
+   * extension from this so hyphae grow smoothly instead of popping in
+   * whole. Render-only: never read by simulation logic. */
+  bornAt?: number;
+}
+
+/** Render-only fading ghost of a regressed/severed hypha segment. */
+export interface HyphaGhost {
+  x1: number; y1: number; x2: number; y2: number;
+  hue: number;
+  thickness: number;
+  startedAt: number;
+  expiresAt: number;
 }
 
 export interface HyphaPulse {
@@ -372,6 +385,16 @@ export interface FungalGenet {
   moistureOptimum: number;
   /** 0..1: boundary competitiveness against rival genets. */
   aggressiveness: number;
+  /** Lifecycle: dormant spore -> germinating -> established network.
+   * Presets and the spore brush start genets as spores with no hyphae;
+   * germination needs suitable moisture/organic/host conditions. A
+   * fully regressed network returns to 'dormant' (spore bank). */
+  stage: 'spore' | 'germinating' | 'established' | 'dormant';
+  /** Where the founding spore landed (soil cell coordinates). */
+  sporeX: number;
+  sporeY: number;
+  /** 0..1 germination progress toward founding hyphae. */
+  germination: number;
   age: number;
   /** Mobile carbon reserve available for maintenance/growth/fruiting. */
   reserveCarbon: number;
@@ -501,7 +524,12 @@ export interface Plant {
   stressLight: number;
   stressAge: number;
   /** Cumulative stress exposure by cause, used to attribute death. */
-  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number };
+  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number; shade: number };
+  /** Absolute light intercepted at this plant's leaves last light tick
+   * (~0..1.12, fraction-of-full-sun scale; derived, recomputed). */
+  interceptedLight: number;
+  /** Canopy height above the base in cells (derived, recomputed). */
+  canopyHeight: number;
   mycorrhizalLinks: number;
   /** Current nutrient-buffer target, scaled by size/canopy demand. */
   nutrientTarget: number;
@@ -782,9 +810,11 @@ export interface ProbeReading {
   ph: number;
   oxygen: number;
   burrow: number;
+  /** Light arriving at the probed cell, % of full sun. */
+  light: number;
 }
 
-export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence';
+export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence' | 'shade';
 
 /** Resources tracked by the closed-budget ledger. Biomass is the living
  * plant-carbon subset of the carbon budget, tracked as its own sub-ledger. */
@@ -826,8 +856,14 @@ export interface SimMetrics {
   hyphaCount: number;
   mycorrhizalLinks: number;
   mushroomCount: number;
-  /** Living fungal genets and their aggregate economy pools. */
+  /** Established fungal genets (nodeCount > 0) and aggregate pools. */
   genetCount: number;
+  /** Genets still in spore/germinating/dormant stage (no network yet). */
+  sporeCount: number;
+  /** Mean ground light under the canopy, fraction of incoming (1=open). */
+  avgGroundLight: number;
+  /** Incoming light at canopy top, fraction-of-full-sun scale. */
+  incomingLight: number;
   fungalBiomass: number;
   fungalReserve: number;
   fungalNutrientPool: number;

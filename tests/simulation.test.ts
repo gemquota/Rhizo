@@ -61,19 +61,20 @@ test('same seed + preset + fixed steps produces the same world', () => {
 });
 
 test('golden trajectory fingerprints match the calibrated model', () => {
-  // Deliberately updated for tranche 4 (mycelium transport economy;
-  // previously 3cda0c31 / 8ddbf0a1 from rainfall-bites + seedling
-  // succession): genet reserve/maintenance/growth costs, saprotrophic
-  // capture, paid source-sink trade, territorial competition and
-  // size-scaled plant nutrient demand intentionally change trajectories.
+  // Deliberately updated for tranche 6 (real light field + canopy
+  // competition, mycelium from spores, plants grow half as fast;
+  // previously f8d59198 / 42024127 from tranche 4): intercepted-light
+  // photosynthesis/stress, ground-light effects, spore germination
+  // instead of pre-grown networks and the 0.5x growth scale
+  // intentionally change trajectories.
   // Any further change here means simulation outcomes moved, not just
   // speed: update only alongside an intentional behaviour change.
   const basin = new TerrariumEngine('basin', 'determinism-check');
   basin.advanceFixedSteps(600);
-  assert.equal(fingerprint(basin), 'f8d59198');
+  assert.equal(fingerprint(basin), 'e561f6d1');
   const oldgrowth = new TerrariumEngine('oldgrowth', 'determinism-check');
   oldgrowth.advanceFixedSteps(600);
-  assert.equal(fingerprint(oldgrowth), '42024127');
+  assert.equal(fingerprint(oldgrowth), 'ff55bbe6');
 });
 
 test('different seeds diverge', () => {
@@ -421,8 +422,9 @@ test('worms are smaller and more plentiful; trees grow larger for longer', () =>
   assert.ok(oak.maxNodes > 78 && pine.maxNodes > 68 && willow.maxNodes > 76, 'tree node budgets raised');
   const oakNodesBefore = oak.nodes.length;
   assert.ok(oak.maturity < 0.22, 'oak starts as a seedling');
-  // From a seedling start the oak needs a few minutes to pass the old cap.
-  oldgrowth.advanceFixedSteps(18000);
+  // From a seedling start the oak needs a few minutes to pass the old cap
+  // (600 sim-seconds since tranche 6 halved plant growth rate).
+  oldgrowth.advanceFixedSteps(36000);
   const oakAfter = oldgrowth.plants.find((p) => p.id === oak.id);
   assert.ok(oakAfter, 'oak survives a benign run');
   assert.ok(oakAfter.nodes.length > oakNodesBefore, 'oak keeps growing');
@@ -471,8 +473,12 @@ test('flat fertile flooding preset: flat thin rich soil, all trees, flood cycle'
   for (const species of ['shrub', 'bush', 'fern', 'wildflower', 'vine', 'grass', 'moss', 'reed', 'anubias', 'lily'] as const) {
     assert.ok(metrics.speciesCounts[species] > 0, `${species} present`);
   }
-  assert.ok(metrics.hyphaCount > 500 && metrics.mycorrhizalLinks > 0, 'mycelium network present');
-  assert.ok(metrics.mushroomCount > 0);
+  // Tranche 6: fungi start as spores — no pre-grown network, links or
+  // fruiting bodies at load; the network establishes alongside seedlings.
+  assert.equal(metrics.hyphaCount, 0, 'no pre-grown hyphae at load');
+  assert.equal(metrics.mycorrhizalLinks, 0, 'no pre-made mycorrhizal links at load');
+  assert.ok(metrics.sporeCount >= 4, 'fungal spores seeded');
+  assert.equal(metrics.mushroomCount, 0, 'mushrooms fruit later from surplus');
   assert.ok(metrics.wormCount >= 30, 'plentiful worms');
   assert.ok(metrics.frogCount > 0 && metrics.robinCount > 0 && metrics.pondCount > 0 && metrics.pollinatorCount > 0);
   assert.ok(metrics.mammalCounts.mole > 0 && metrics.mammalCounts.wombat > 0 && metrics.mammalCounts.quoll > 0);
@@ -561,7 +567,9 @@ test('all preset flora start as seedlings and grow into succession', () => {
   // Seedlings develop: basin biomass and tree maturity rise substantially.
   const basin = new TerrariumEngine('basin', 'seedling-check');
   const initialBiomass = basin.computeMetrics().totalBiomass;
-  basin.advanceFixedSteps(18000); // 300 sim-seconds
+  // 600 sim-seconds: tranche 6 halved plant growth rate, so succession
+  // is judged over the longer horizon it now takes.
+  basin.advanceFixedSteps(36000);
   const grown = basin.computeMetrics();
   assert.ok(grown.totalBiomass > initialBiomass * 2.5, 'seedling forest grows');
   const trees = basin.plants.filter((p) =>

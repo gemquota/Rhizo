@@ -14,6 +14,7 @@ import { SNAPSHOT_VERSION, SNAPSHOT_KIND, WorldSnapshot, SnapshotError, encodeBy
 import { createRngStreams, rngStreamStates, restoreRngStreams, normaliseSeed } from './rng';
 import { plantScaleFor } from './scale';
 import { createGenet } from './mycelium';
+import { updateLightField } from './light';
 
 // ---------------- SNAPSHOT SAVE / LOAD ----------------
 
@@ -235,10 +236,13 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 };
-    } else if (!Number.isFinite(plant.stressExposure.waterlogging)) {
-      plant.stressExposure.waterlogging = 0;
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 };
+    } else {
+      if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
+      if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
     }
+    plant.interceptedLight = Number.isFinite(plant.interceptedLight) ? plant.interceptedLight : 0;
+    plant.canopyHeight = Number.isFinite(plant.canopyHeight) ? plant.canopyHeight : 0;
     plant.nutrientTarget = Number.isFinite(plant.nutrientTarget) ? plant.nutrientTarget : 0.75;
     plant.fungalSupport = Number.isFinite(plant.fungalSupport) ? plant.fungalSupport : 0;
     plant.fungalCarbonPaid = Number.isFinite(plant.fungalCarbonPaid) ? plant.fungalCarbonPaid : 0;
@@ -268,6 +272,18 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   } else {
     // Default any fields added after a genet snapshot was taken.
     for (const genet of engine.genets) {
+      // Pre-spore snapshots: a genet with hyphae was established; one
+      // without is treated as a dormant spore at the world centre.
+      if (!genet.stage) genet.stage = genet.nodeCount > 0 ? 'established' : 'dormant';
+      genet.sporeX = Number.isFinite(genet.sporeX) ? genet.sporeX : engine.width / 2;
+      genet.sporeY = Number.isFinite(genet.sporeY)
+        ? genet.sporeY
+        : engine.surfaceY[Math.floor(engine.width / 2)] + 4;
+      genet.germination = Number.isFinite(genet.germination)
+        ? genet.germination
+        : genet.stage === 'established'
+          ? 1
+          : 0.35;
       genet.reserveCarbon = Number.isFinite(genet.reserveCarbon) ? genet.reserveCarbon : 0.5;
       genet.nutrientPool = Number.isFinite(genet.nutrientPool) ? genet.nutrientPool : 0;
       genet.waterPool = Number.isFinite(genet.waterPool) ? genet.waterPool : 0;
@@ -338,12 +354,15 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     deaths.waterlogging = Number.isFinite(deaths.waterlogging) ? deaths.waterlogging : 0;
     deaths.starvation = Number.isFinite(deaths.starvation) ? deaths.starvation : 0;
     deaths.senescence = Number.isFinite(deaths.senescence) ? deaths.senescence : 0;
+    deaths.shade = Number.isFinite(deaths.shade) ? deaths.shade : 0;
     engine.ledgerActive = true;
   } else {
     // v1 snapshot: start a fresh ledger from the restored storage.
     engine.resetLedger();
   }
   engine.soilDirty = true;
+  // Light field is derived state: recompute from restored geometry.
+  updateLightField(engine);
   return snap;
 }
 
@@ -401,14 +420,16 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
     mycorrhizalLinks: mycoLinks,
     mushroomCount: engine.mushrooms.length,
     genetCount: engine.genets.filter((g) => g.nodeCount > 0).length,
+    sporeCount: engine.genets.filter((g) => g.stage !== 'established').length,
+    avgGroundLight: engine.avgGroundLight,
+    incomingLight: engine.incomingLightNow,
     fungalBiomass: engine.genets.reduce((sum, g) => sum + g.biomass, 0),
     fungalReserve: engine.genets.reduce((sum, g) => sum + g.reserveCarbon, 0),
     fungalNutrientPool: engine.genets.reduce((sum, g) => sum + g.nutrientPool, 0),
     fungalWaterPool: engine.genets.reduce((sum, g) => sum + g.waterPool, 0),
     genets: engine.genets
-      .filter((g) => g.nodeCount > 0)
       .map((g) => ({ ...g }))
-      .sort((a, b) => b.biomass - a.biomass),
+      .sort((a, b) => b.biomass - a.biomass || b.germination - a.germination),
     wormCount: engine.worms.length,
     wormSpeciesCounts: {
       nightcrawler: engine.worms.filter((w) => w.species === 'nightcrawler').length,
@@ -462,7 +483,8 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
       engine.ledger.plantDeathsByCause.drought +
       engine.ledger.plantDeathsByCause.waterlogging +
       engine.ledger.plantDeathsByCause.starvation +
-      engine.ledger.plantDeathsByCause.senescence,
+      engine.ledger.plantDeathsByCause.senescence +
+      (engine.ledger.plantDeathsByCause.shade ?? 0),
     plantDeathsByCause: { ...engine.ledger.plantDeathsByCause },
     avgPlantHealth: engine.plants.length ? healthSum / engine.plants.length : 1,
     totalBiomass: biomassSum,

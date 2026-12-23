@@ -77,7 +77,9 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
         moisture[ti] += absorb;
         sw -= absorb;
       }
-      const evaporated = Math.min(sw, evap * cloudMul);
+      // Canopy shade cools the surface: shaded columns evaporate less.
+      const shadeMul = 0.35 + 0.65 * engine.groundLight[x];
+      const evaporated = Math.min(sw, evap * cloudMul * shadeMul);
       sw -= evaporated;
       evaporationOut += evaporated;
       surfaceWater[x] = sw;
@@ -98,7 +100,7 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
         const depthFactor = dy === 0 ? 0.55 : dy === 1 ? 0.29 : dy === 2 ? 0.14 : 0.07;
         const soilEvap = Math.min(
           m - 0.02,
-          evap * depthFactor * cloudMul * (m / (m + 0.22)),
+          evap * depthFactor * cloudMul * (0.35 + 0.65 * engine.groundLight[x]) * (m / (m + 0.22)),
         );
         moisture[ti] -= soilEvap;
         evaporationOut += soilEvap;

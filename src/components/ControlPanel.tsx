@@ -630,7 +630,9 @@ export function ControlPanel({
               Storage · cumulative in/out · closure error. Plant deaths {metrics.plantDeaths} (
               {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.waterlogging}{' '}
               waterlogging · {metrics.plantDeathsByCause.starvation} starvation ·{' '}
-              {metrics.plantDeathsByCause.senescence} senescence).
+              {metrics.plantDeathsByCause.shade} shade ·{' '}
+              {metrics.plantDeathsByCause.senescence} senescence). Ground light{' '}
+              {Math.round(metrics.avgGroundLight * 100)}% of incoming under the canopy.
             </p>
           </div>
 
@@ -654,7 +656,10 @@ export function ControlPanel({
                         className="inline-block h-2 w-2 rounded-full"
                         style={{ backgroundColor: `hsl(${genet.hue}, 52%, 70%)` }}
                       />
-                      #{genet.id} · {genet.nodeCount} hyphae
+                      #{genet.id} ·{' '}
+                      {genet.stage === 'established'
+                        ? `${genet.nodeCount} hyphae`
+                        : `${genet.stage} ${Math.round(genet.germination * 100)}%`}
                     </span>
                     <span className="font-mono tabular-nums text-[#e6d7ae]">
                       {genet.linkedPlants} plants · {genet.dockedLinks} links
@@ -667,7 +672,8 @@ export function ControlPanel({
                 ))}
               </div>
               <p className="mt-1.5 text-[10px] leading-relaxed text-[#727c73]">
-                Plants pay carbon (C→) for nutrients/water delivered (N←); seedlings get a nurse
+                Genets start as spores and germinate where moisture/organic/hosts suit; plants pay
+                carbon (C→) for nutrients/water delivered (N←); seedlings get a nurse
                 discount and carbon subsidy. Reserve {metrics.fungalReserve.toFixed(2)} C · nutrient
                 pool {metrics.fungalNutrientPool.toFixed(2)} · water pool{' '}
                 {metrics.fungalWaterPool.toFixed(2)}.

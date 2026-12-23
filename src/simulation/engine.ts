@@ -24,6 +24,7 @@ import {
   type FloodPhase,
   MAX_STEPS_PER_FRAME,
   MUSHROOM_CARBON,
+  PLANT_GROWTH_RATE_SCALE,
 } from './constants';
 import type { WorldSnapshot } from './snapshot';
 import {
@@ -40,6 +41,7 @@ import {
   FungalGenet,
   GRID_H,
   GRID_W,
+  HyphaGhost,
   HyphaNode,
   HyphaPulse,
   Mammal,
@@ -73,10 +75,11 @@ import {
 import { loadPreset as loadPresetImpl, seedStarterRain as seedStarterRainImpl, seedWormPopulation as seedWormPopulationImpl, spawnBracketFungiForTrees as spawnBracketFungiForTreesImpl } from './presets';
 import { depositParticle as depositParticleImpl, exportParticle as exportParticleImpl, floodTargetDepth as floodTargetDepthImpl, handleRainImpact as handleRainImpactImpl, updateFloodCycle as updateFloodCycleImpl, updateRainAndSedimentFlux as updateRainAndSedimentFluxImpl, updateSplashes as updateSplashesImpl, updateSpores as updateSporesImpl } from './weather';
 import { updateBiogeochemistry as updateBiogeochemistryImpl, updateHydrology as updateHydrologyImpl } from './soil';
-import { addHyphaNode as addHyphaNodeImpl, createGenet as createGenetImpl, growHyphaeBatch as growHyphaeBatchImpl, pruneHyphae as pruneHyphaeImpl, spawnMushroom as spawnMushroomImpl, spawnMyceliumColony as spawnMyceliumColonyImpl, updateFungalEconomy as updateFungalEconomyImpl, updateMycelium as updateMyceliumImpl, updateMyceliumField as updateMyceliumFieldImpl, updatePulses as updatePulsesImpl } from './mycelium';
+import { addHyphaNode as addHyphaNodeImpl, createGenet as createGenetImpl, growHyphaeBatch as growHyphaeBatchImpl, pruneHyphae as pruneHyphaeImpl, spawnMushroom as spawnMushroomImpl, spawnFungalSpore as spawnFungalSporeImpl, spawnMyceliumColony as spawnMyceliumColonyImpl, updateFungalEconomy as updateFungalEconomyImpl, updateMycelium as updateMyceliumImpl, updateMyceliumField as updateMyceliumFieldImpl, updatePulses as updatePulsesImpl } from './mycelium';
 import { spawnArthropod as spawnArthropodImpl, spawnFaunaBrush as spawnFaunaBrushImpl, spawnFlatworm as spawnFlatwormImpl, spawnFrog as spawnFrogImpl, spawnMammal as spawnMammalImpl, spawnPollinator as spawnPollinatorImpl, spawnPondCritter as spawnPondCritterImpl, spawnRobin as spawnRobinImpl, spawnSlug as spawnSlugImpl, spawnSnail as spawnSnailImpl, spawnSpringtail as spawnSpringtailImpl, spawnWorm as spawnWormImpl, spawnWormSpecies as spawnWormSpeciesImpl, updateFauna as updateFaunaImpl } from './faunaSpawns';
 import { advancePlant as advancePlantImpl, killPlant as killPlantImpl, pushTreeNode as pushTreeNodeImpl, spawnPlant as spawnPlantImpl, spawnRootSegment as spawnRootSegmentImpl, spawnShootSegment as spawnShootSegmentImpl, tryGerminate as tryGerminateImpl, tryNaturalColonization as tryNaturalColonizationImpl, updatePlants as updatePlantsImpl } from './plants';
 import { applyBrush as applyBrushImpl, probeAt as probeAtImpl } from './interactions';
+import { updateLightField as updateLightFieldImpl } from './light';
 import { computeMetrics as computeMetricsImpl, restoreSnapshot as restoreSnapshotImpl, serializeSnapshot as serializeSnapshotImpl } from './snapshotIo';
 
 export {
@@ -89,6 +92,7 @@ export {
   MAX_COCOONS,
   MAX_STEPS_PER_FRAME,
   MAX_WORMS,
+  PLANT_GROWTH_RATE_SCALE,
   SPECIES_TRAITS,
   type FloodPhase,
 } from './constants';
@@ -112,6 +116,18 @@ export class TerrariumEngine {
   myceliumOwnerStrength: Float32Array;
   burrowField: Float32Array;
   strataLayer: Float32Array;
+  /** Canopy light field (tranche 6, derived): light arriving at each
+   * cell, stamped leaf-area density scratch, per-column ground light
+   * fraction, and per-plant intercepted light. Recomputed every plant
+   * tick; not persisted in snapshots. */
+  lightField: Float32Array;
+  /** @internal subsystem access */ canopyDensity: Float32Array;
+  groundLight: Float32Array;
+  /** @internal subsystem access */ lightByPlant = new Float64Array(MAX_PLANTS);
+  avgGroundLight = 1;
+  incomingLightNow = 0;
+  /** Bumped each light recompute so the light view layer can refresh. */
+  lightVersion = 0;
   grainSeed: Float32Array;
 
   // Columnar caches
@@ -124,6 +140,13 @@ export class TerrariumEngine {
   splashes: SplashParticle[] = [];
   spores: SporeParticle[] = [];
   hyphae: HyphaNode[] = [];
+  /** Render-only fading segments for regressed/severed hyphae. Not
+   * simulated, not snapshotted, no RNG: visual smoothing only. */
+  hyphaGhosts: HyphaGhost[] = [];
+  /** Plant growth-rate scale; defaults to PLANT_GROWTH_RATE_SCALE (0.5).
+   * A field (not a user param) so tests/experiments can compare rates
+   * under identical conditions; cloned with the engine. */
+  plantGrowthScale = PLANT_GROWTH_RATE_SCALE;
   /** Fungal genets (colonies) carrying the transport-economy pools. */
   genets: FungalGenet[] = [];
   hyphaMap: Map<number, HyphaNode> = new Map();
@@ -234,6 +257,9 @@ export class TerrariumEngine {
     this.myceliumOwnerStrength = new Float32Array(this.size);
     this.burrowField = new Float32Array(this.size);
     this.strataLayer = new Float32Array(this.size);
+    this.lightField = new Float32Array(this.size);
+    this.canopyDensity = new Float32Array(this.size);
+    this.groundLight = new Float32Array(this.width).fill(1);
     this.grainSeed = new Float32Array(this.size);
     this.surfaceY = new Int16Array(this.width);
     this.surfaceWater = new Float32Array(this.width);
@@ -278,6 +304,13 @@ export class TerrariumEngine {
     copy.myceliumOwnerStrength = this.myceliumOwnerStrength.slice();
     copy.burrowField = this.burrowField.slice();
     copy.strataLayer = this.strataLayer.slice();
+    copy.lightField = this.lightField.slice();
+    copy.canopyDensity = new Float32Array(this.size);
+    copy.groundLight = this.groundLight.slice();
+    copy.lightByPlant = this.lightByPlant.slice();
+    copy.avgGroundLight = this.avgGroundLight;
+    copy.incomingLightNow = this.incomingLightNow;
+    copy.lightVersion = this.lightVersion;
     copy.grainSeed = this.grainSeed.slice();
     copy.surfaceY = this.surfaceY.slice();
     copy.surfaceWater = this.surfaceWater.slice();
@@ -287,6 +320,8 @@ export class TerrariumEngine {
     copy.splashes = deep(this.splashes);
     copy.spores = deep(this.spores);
     copy.hyphae = deep(this.hyphae);
+    copy.hyphaGhosts = deep(this.hyphaGhosts);
+    copy.plantGrowthScale = this.plantGrowthScale;
     copy.genets = deep(this.genets);
     copy.pulses = deep(this.pulses);
     copy.mushrooms = deep(this.mushrooms);
@@ -608,6 +643,11 @@ export class TerrariumEngine {
     for (let i = 0; i < n; i++) this.stepFixed(FIXED_DT);
   }
 
+  /** Render interpolation fraction within the current fixed step. */
+  renderAlpha(): number {
+    return Math.min(1, Math.max(0, this.accumulator / FIXED_DT));
+  }
+
   /** Advance one visible tick (3 fixed steps = 50ms of sim time), even when paused. */
   stepOnce(): void {
     this.advanceFixedSteps(3);
@@ -736,6 +776,17 @@ export class TerrariumEngine {
 
   spawnMyceliumColony(gx: number, gy: number, initialSteps = 16): void {
     spawnMyceliumColonyImpl(this, gx, gy, initialSteps);
+  }
+
+  /** Inoculate a fungal spore: a genet with no hyphae that germinates
+   * under suitable conditions. Returns the genet, or null at cap. */
+  spawnFungalSpore(gx: number, gy: number): FungalGenet | null {
+    return spawnFungalSporeImpl(this, gx, gy);
+  }
+
+  /** Recompute the canopy light field (derived state). */
+  updateLightField(): void {
+    updateLightFieldImpl(this);
   }
 
   private addHyphaNode(node: HyphaNode): void {

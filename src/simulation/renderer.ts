@@ -3,6 +3,7 @@ import { renderEcosystemFauna } from './faunaRenderer';
 import { drawAtmosphereShafts as drawAtmosphereShaftsImpl, drawMycelium as drawMyceliumImpl, drawRoots as drawRootsImpl, drawSky as drawSkyImpl, drawSoilSurfaceEdge as drawSoilSurfaceEdgeImpl, drawSubsurfaceSparkles as drawSubsurfaceSparklesImpl, drawSurfaceWater as drawSurfaceWaterImpl } from './sceneRenderer';
 import { drawAgave as drawAgaveImpl, drawAnubias as drawAnubiasImpl, drawBlossom as drawBlossomImpl, drawFern as drawFernImpl, drawGrass as drawGrassImpl, drawLeafShape as drawLeafShapeImpl, drawLily as drawLilyImpl, drawMoss as drawMossImpl, drawMushroom as drawMushroomImpl, drawPlant as drawPlantImpl, drawReed as drawReedImpl } from './floraRenderer';
 import { drawCursor as drawCursorImpl, drawPondCritters as drawPondCrittersImpl, drawRain as drawRainImpl, drawScaleOverlay as drawScaleOverlayImpl, drawSplashes as drawSplashesImpl, drawSpores as drawSporesImpl } from './particleRenderer';
+import { advanceDisplayedSurface, smoothedSurfaceProfile } from './smoothing';
 import {
   BrushTool,
   GRID_H,
@@ -43,10 +44,15 @@ export class TerrariumRenderer {
   private soilCtx: CanvasRenderingContext2D;
   private soilImg: ImageData;
   private lastRenderedLayer: ViewLayer | null = null;
+  private lastLightVersion = -1;
   /** Highest surface row drawn into the soil bitmap last rebuild; rows
    * above the current highest surface are all Air and are skipped, with
    * alpha cleared for any rows that were soil last time. */
   private lastSoilTopRow = 0;
+  /** Displayed (eased) smoothed surface profile, render-only. Each
+   * renderer instance owns its own, so experiment split view worlds
+   * smooth independently. Null until first frame / after resize. */
+  private displayedSurface: Float32Array | null = null;
 
   constructor() {
     this.soilCanvas = document.createElement('canvas');
@@ -170,6 +176,26 @@ export class TerrariumRenderer {
               gr = lerp(168, 134, u);
               b = lerp(108, 198, u);
             }
+          }
+        } else if (layer === 'light') {
+          // Ground/canopy light arriving at this cell: deep blue-green
+          // shade through canopy green to warm full sun. Below the
+          // surface the arriving light is the ground-light value.
+          const t = clamp(engine.lightField[i], 0, 1);
+          if (t < 0.5) {
+            const u = t * 2;
+            r = lerp(20, 61, u) + (g - 0.5) * 6;
+            gr = lerp(32, 107, u) + (g - 0.5) * 6;
+            b = lerp(46, 79, u) + (g - 0.5) * 6;
+          } else {
+            const u = (t - 0.5) * 2;
+            r = lerp(61, 242, u) + (g - 0.5) * 6;
+            gr = lerp(107, 208, u) + (g - 0.5) * 6;
+            b = lerp(79, 107, u) + (g - 0.5) * 6;
+          }
+          if (depthFromSurface > 2) {
+            const dim = Math.max(0.35, 1 - depthFromSurface * 0.03);
+            r *= dim; gr *= dim; b *= dim;
           }
         } else if (layer === 'mycelium') {
           const lum = mat === MAT_BEDROCK ? 16 : mat === MAT_CLAY ? 26 : mat === MAT_SAND ? 32 : 22;
@@ -313,8 +339,13 @@ export class TerrariumRenderer {
     height: number,
     opts: RenderOptions,
   ): void {
-    if (engine.soilDirty || this.lastRenderedLayer !== opts.layer) {
+    if (
+      engine.soilDirty ||
+      this.lastRenderedLayer !== opts.layer ||
+      (opts.layer === 'light' && this.lastLightVersion !== engine.lightVersion)
+    ) {
       this.rebuildSoilBitmap(engine, opts.layer);
+      this.lastLightVersion = engine.lightVersion;
     }
 
     // 1. Full-bleed atmospheric sky backdrop behind camera world
@@ -361,14 +392,26 @@ export class TerrariumRenderer {
       this.drawMushroom(ctx, engine, m, sx, sy);
     }
 
-    // 6. Soil cross-section bitmap (320x192)
+    // 6. Soil cross-section bitmap (320x192). Bilinear interpolation at
+    // every zoom (tranche 6) so material boundaries and layer edges
+    // blend between cells instead of reading as hard blocks; the
+    // bitmap itself and its cache invalidation are unchanged.
     ctx.save();
-    ctx.imageSmoothingEnabled = opts.camera.zoom < 2.2;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(this.soilCanvas, 0, 0, engine.width * sx, engine.height * sy);
     ctx.restore();
 
-    // 7. Crisp soil horizon line
-    this.drawSoilSurfaceEdge(ctx, engine, sx, sy, opts.layer);
+    // 7. Smoothed soil horizon contour: slope-aware profile eased over
+    // a few frames so erosion/sediment cell flips glide; cliffs and
+    // preset loads snap (see smoothing.ts). Render-only.
+    const targetProfile = smoothedSurfaceProfile(engine.surfaceY);
+    if (!this.displayedSurface || this.displayedSurface.length !== targetProfile.length) {
+      this.displayedSurface = targetProfile;
+    } else {
+      advanceDisplayedSurface(this.displayedSurface, targetProfile);
+    }
+    this.drawSoilSurfaceEdge(ctx, engine, sx, sy, opts.layer, this.displayedSurface);
 
     // 8. Subsurface roots & Mycelium network
     this.drawRoots(ctx, engine, sx, sy, opts.layer);
@@ -421,8 +464,8 @@ export class TerrariumRenderer {
     drawSurfaceWaterImpl(ctx, engine, sx, sy, layer, pass);
   }
 
-  private drawSoilSurfaceEdge(ctx: CanvasRenderingContext2D, engine: TerrariumEngine, sx: number, sy: number, layer: ViewLayer): void {
-    drawSoilSurfaceEdgeImpl(ctx, engine, sx, sy, layer);
+  private drawSoilSurfaceEdge(ctx: CanvasRenderingContext2D, engine: TerrariumEngine, sx: number, sy: number, layer: ViewLayer, profile?: Float32Array): void {
+    drawSoilSurfaceEdgeImpl(ctx, engine, sx, sy, layer, profile);
   }
 
   private drawSubsurfaceSparkles(ctx: CanvasRenderingContext2D, engine: TerrariumEngine, sx: number, sy: number, boosted: boolean): void {
