@@ -360,6 +360,133 @@ restore carries a small pre-existing carbon-ledger offset (~3–6e-3,
 present before this tranche; live-run closure is ~1e-5).
 
 
+## Soil chemistry, drainage and structure (tranche 7)
+
+Parameter sweeps after tranche 6 found two decorative sliders: targetPh
+4.0 vs 8.5 produced bit-identical ecology (pH fed only the view layer
+and probe), and drainageRate 0 vs 100 was bit-identical in Basin and
+Floodplain (the old code only fired on a bedrock-adjacent cell above
+0.65 moisture, which apparently never occurs). Tranche 7 makes both
+bite, splits nutrients into nitrogen/phosphorus, and rebuilds
+root/mycelium structure at finer resolution.
+
+### pH coupling (`src/simulation/chemistry.ts`)
+
+Each species has a pH optimum and tolerance (pine 5.0, moss 5.2, fern
+5.4 … grass 6.6, aspen 6.8, agave 7.3). Root-zone pH away from the
+optimum cuts uptake efficiency and photosynthesis and builds pH stress
+(its own death cause, shown in the drawer); germination is pH-gated.
+Phosphorus availability peaks near pH 6.5 and falls off in acid
+(Fe/Al fixation) and alkaline (Ca fixation) soil; nitrogen
+availability is milder. Bacterial decomposition peaks near neutral
+while fungi are acid-tolerant (genets carry a heritable pH optimum
+~5.1–6.4), so acid soil shifts decomposition toward the mycelium.
+Soil pH relaxes toward targetPh modified by organic matter, mycelium,
+clay buffering and leaching.
+
+Basin, 300 sim-seconds, 3 seeds (means): targetPh 4.0 / 6.4 / 8.5 →
+biomass 51 / 69 / 56, health 0.88 / 0.96 / 0.88, plants 87 / 103 / 90.
+Composition sorts: acidophile biomass (pine/moss/fern/birch) 15.7 →
+17.8 → 9.8, calcicole biomass (agave/aspen/grass/wildflower) 6.1 →
+12.3 → 11.7. Acid soil also flips limitation: N-limited/P-limited
+plants 7/3 at defaults vs 6/15 at pH 4.0 (phosphorus fixation).
+
+### Nitrogen / phosphorus split
+
+The single nutrient pool is now nitrogen (mobile: leaches down-profile
+and out with drainage, replenished by decomposition, fauna
+mineralisation, flood silt, sediment and a small rain deposition) and
+phosphorus (sorbed: barely leaches, replenished mainly by mineral
+weathering of clay/sand — bedrock is apatite-bearing — plus
+decomposition). Soil fields, plant buffers/stores, genet trade pools
+and delivery (P priced 1.55x, fungi mine P preferentially),
+decomposition release and the closed budget ledger all carry N and P
+separately; closure stays ~1e-5. Tissue demand is species-specific
+(N share 0.62 moss … 0.78 grass of the old nutrient unit; legacy
+snapshots/particles split 72:28 on migration, snapshot v3). Growth is
+Liebig-limited by whichever nutrient is scarcer relative to its buffer
+target; each plant records its limiting nutrient and the drawer/sweep
+metrics count N- vs P-limited plants. Root conductance was lowered so
+limitation actually binds: at Basin defaults ~7 plants are N-limited
+and ~3 P-limited, and acid soil switches the majority to P-limited
+(above). The N/P view layer shows Liebig fertility with P-scarce cells
+tinted magenta; probe and drawer report N and P separately.
+
+### Drainage
+
+Deep soil water above field capacity (by texture: sand 0.26, loam
+0.46, litter 0.55, clay 0.62) now percolates out of the profile at a
+rate set by drainageRate, texture permeability, compaction/burrows and
+depth — a ledger water out-flux carrying dissolved nitrogen but
+little phosphorus. Basin 300 sim-seconds: drainage 0 / 35 / 100 →
+surface water 310 / 186 / 10, mean moisture 40 / 39 / 38, drainage
+flux 0 / 378 / 1084 units. Floodplain: drainage 0 → 100 drops surface
+water 123 → 31 and moisture 71 → 68 while the flood cycle and biomass
+(~120) hold; soil N% falls 28 → 25 from leaching.
+
+### Roots and mycelium structure
+
+Tranche 6 render interpolation was smooth, but segments were long,
+straight and rounded, and roots read as a single tap root (the old
+model literally had one root chain per plant — tips never branched).
+Now growth is in the model: every hypha/root segment carries
+`growProgress` advancing at a tip speed (hyphae 1.7, roots 0.85
+cells/sim-second), children only spawn from near-complete parents, and
+the renderer interpolates within the current fixed step — max tip
+displacement per rendered frame at 1x is ~0.03 cells. Hypha segments
+are short (mean ~1.6 cells, was 3.2–5.4), meander (frequent small
+direction wander plus per-segment bend), taper from parent diameter to
+a pointed tip, and branch laterally at 35–60° with density rising in
+organic-rich soil (dense exploitation, sparse exploration); order-0
+hyphae thicken into rhizomorph cords while frontier hyphae stay fine,
+septa show at deep zoom, and chemotropism scores moisture/organic/P/
+host gradients. Roots branch by species architecture (taproot pine/oak/
+agave, fibrous grass/reed, shallow willow/birch/aquatics, heart
+shrub/fern), with multiple primary roots fanning from the crown as the
+plant matures (mature floodplain trees carry 5–8 primaries, spread
+comparable to canopy), branching orders tapering to fine rootlets with
+root hairs at deep zoom, gravitropism plus hydro/nutrient foraging
+(proliferate in rich/wet patches, avoid dry/anoxic/bedrock), and
+uptake weighted by root order and tip progress so structure drives
+uptake. Roots render brighter/thicker so laterals are visible at
+normal zoom; mycorrhizal docking dots sit on fine roots.
+
+### Terrain resolution, fauna size, zoom
+
+Zoom max is 4x deeper (4.5 → 18; wheel, pinch and buttons; the
+renderer camera clamp was the binding constraint). Worms and
+insects/arthropods are half size (worm scale 0.46 → 0.23, arthropod
+0.6 → 0.3, microfauna 0.7 → 0.35; worm cap 150 → 260 and springtail
+populations up ~1.7x to compensate; larger fauna unchanged). The soil
+bitmap is rendered at doubled resolution (640x680, bilinear
+material-boundary blending plus deterministic sub-cell grain) so deep
+zoom shows half-cell terrain detail.
+
+The simulation grid itself remains 320x340. Doubling it to 640x680
+with the same physical world size is a coordinate-system refactor:
+~390 geometry sites (196 surfaceY reads, 146 width/height uses, preset
+terrain profiles and spawn positions in absolute cells, fauna/root/
+hypha lengths and speeds, brush radii, flood depths, light-field
+stamps) plus budget-unit rescaling (field storage would quadruple at
+equal concentrations) and snapshot upsampling. Field loops already
+dominate step cost in soil-heavy presets, so 4x cells would also push
+step time from ~0.7 ms toward ~2 ms (experiment pair ~4 ms/step,
+before the 2x bitmap expansion), squeezing the 8x speed setting. That
+refactor deserves its own tranche with byte-level migration tests
+rather than riding along with chemistry; the doubled render bitmap,
+finer hypha/root geometry and 4x zoom deliver the visible resolution
+gain now. Old snapshots migrate (nutrients split 72:28) and seed codes
+are unchanged.
+
+Limitations: transport distance is still centroid-attenuated, not
+hyphal-graph pathfinding; soil N:P ratio drifts slowly because pools
+are large relative to fluxes, so limitation switching is clearest via
+pH fixation and species demand ratios rather than weathering alone;
+visual smoothness/structure cannot be fully proven headlessly (segment
+lengths, tip displacement and branching are unit-tested; the look
+needs a live check).
+
+
 ## Controls
 
 - **Presets** (top bar): Watershed Basin, Mineral Terraces, Fresh Bedrock,

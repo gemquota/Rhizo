@@ -24,7 +24,7 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 export interface CameraState {
-  zoom: number; // 1.0 .. 4.5
+  zoom: number; // 1.0 .. 18 (4x deeper than tranche 6)
   panX: number; // world center X (0..GRID_W)
   panY: number; // world center Y (0..GRID_H)
 }
@@ -43,6 +43,11 @@ export class TerrariumRenderer {
   private soilCanvas: HTMLCanvasElement;
   private soilCtx: CanvasRenderingContext2D;
   private soilImg: ImageData;
+  /** Per-cell colour scratch; expanded 2x into soilImg (tranche 7
+   * doubled terrain rendering resolution: 640x680 bitmap with
+   * bilinear material-boundary blending and sub-cell grain, while the
+   * simulation grid stays 320x340 — see README tranche 7). */
+  private cellColours = new Uint8ClampedArray(GRID_W * GRID_H * 4);
   private lastRenderedLayer: ViewLayer | null = null;
   private lastLightVersion = -1;
   /** Highest surface row drawn into the soil bitmap last rebuild; rows
@@ -56,23 +61,24 @@ export class TerrariumRenderer {
 
   constructor() {
     this.soilCanvas = document.createElement('canvas');
-    this.soilCanvas.width = GRID_W;
-    this.soilCanvas.height = GRID_H;
+    this.soilCanvas.width = GRID_W * 2;
+    this.soilCanvas.height = GRID_H * 2;
     const ctx = this.soilCanvas.getContext('2d');
     if (!ctx) throw new Error('2D context unavailable');
     this.soilCtx = ctx;
-    this.soilImg = ctx.createImageData(GRID_W, GRID_H);
+    this.soilImg = ctx.createImageData(GRID_W * 2, GRID_H * 2);
   }
 
   private rebuildSoilBitmap(engine: TerrariumEngine, layer: ViewLayer): void {
-    const data = this.soilImg.data;
+    const data = this.cellColours;
     const W = engine.width;
     const H = engine.height;
     const material = engine.material;
     const grainSeed = engine.grainSeed;
     const moisture = engine.moisture;
     const organic = engine.organic;
-    const nutrients = engine.nutrients;
+    const nitrogen = engine.nitrogen;
+    const phosphorus = engine.phosphorus;
     const myceliumField = engine.myceliumField;
     const strataLayer = engine.strataLayer;
     const surfaceY = engine.surfaceY;
@@ -110,7 +116,8 @@ export class TerrariumRenderer {
         const g = grainSeed[i];
         const m = moisture[i];
         const o = organic[i];
-        const n = nutrients[i];
+        const n = nitrogen[i] + phosphorus[i];
+        const pRatio = phosphorus[i] / Math.max(0.01, nitrogen[i] + phosphorus[i]);
         const myc = myceliumField[i];
         const strata = strataLayer[i];
         const sy = surfaceY[x];
@@ -144,7 +151,10 @@ export class TerrariumRenderer {
             gr = 27 + g * 6;
             b = 30 + g * 7;
           } else {
-            const t = clamp(n * 0.72 + o * 0.28, 0, 1);
+            // Liebig fertility: limited by scarcer of N/P vs tissue ratio;
+            // P-scarce cells tint magenta, N-scarce stay amber-green.
+            const liebig = Math.min(nitrogen[i] / 0.72, phosphorus[i] / 0.28);
+            const t = clamp(liebig * 0.72 + o * 0.28, 0, 1);
             if (t < 0.5) {
               const u = t * 2;
               r = lerp(38, 184, u);
@@ -156,6 +166,7 @@ export class TerrariumRenderer {
               gr = lerp(126, 202, u);
               b = lerp(52, 118, u);
             }
+            if (pRatio < 0.2) { r = lerp(r, 196, 0.45); b = lerp(b, 168, 0.45); }
           }
         } else if (layer === 'ph') {
           // Soil pH ramp: Acidic 4.5 (amber-coral) -> Neutral 6.5 (olive-sage) -> Alkaline 8.5 (cerulean)
@@ -296,6 +307,43 @@ export class TerrariumRenderer {
       }
     }
 
+    // Expand per-cell colours to the 2x bitmap: bilinear blend across
+    // material boundaries plus deterministic sub-cell grain, so deep
+    // zoom shows half-cell terrain detail instead of big flat squares.
+    const out = this.soilImg.data;
+    const outW = W * 2;
+    for (let y = this.lastSoilTopRow * 2; y < H * 2; y++) {
+      const cy = y >> 1;
+      const fy = (y & 1) * 0.5 - 0.25; // subpixel centre offset in cells
+      const y0 = Math.max(0, Math.min(H - 1, cy + (fy < 0 ? -1 : 0)));
+      const y1 = Math.max(0, Math.min(H - 1, y0 + 1));
+      const ty = fy < 0 ? fy + 1 : fy;
+      for (let x = 0; x < outW; x++) {
+        const cx = x >> 1;
+        const fx = (x & 1) * 0.5 - 0.25;
+        const x0 = Math.max(0, Math.min(W - 1, cx + (fx < 0 ? -1 : 0)));
+        const x1 = Math.max(0, Math.min(W - 1, x0 + 1));
+        const tx = fx < 0 ? fx + 1 : fx;
+        const i00 = (y0 * W + x0) * 4;
+        const i10 = (y0 * W + x1) * 4;
+        const i01 = (y1 * W + x0) * 4;
+        const i11 = (y1 * W + x1) * 4;
+        const o = (y * outW + x) * 4;
+        // Sub-cell grain: integer hash of subpixel coords, +-5%.
+        let hsh = (x * 374761393 + y * 668265263) | 0;
+        hsh = (hsh ^ (hsh >> 13)) | 0;
+        hsh = Math.imul(hsh, 1274126177);
+        const grain = 0.95 + (((hsh ^ (hsh >> 16)) >>> 0) / 4294967295) * 0.1;
+        for (let c = 0; c < 3; c++) {
+          const top = data[i00 + c] + (data[i10 + c] - data[i00 + c]) * tx;
+          const bot = data[i01 + c] + (data[i11 + c] - data[i01 + c]) * tx;
+          out[o + c] = (top + (bot - top) * ty) * grain;
+        }
+        const aTop = data[i00 + 3] + (data[i10 + 3] - data[i00 + 3]) * tx;
+        const aBot = data[i01 + 3] + (data[i11 + 3] - data[i01 + 3]) * tx;
+        out[o + 3] = aTop + (aBot - aTop) * ty;
+      }
+    }
     this.soilCtx.putImageData(this.soilImg, 0, 0);
     this.lastRenderedLayer = layer;
     engine.soilDirty = false;
@@ -303,7 +351,7 @@ export class TerrariumRenderer {
 
   // Clamp camera so viewport ALWAYS stays 100% inside [0..GRID_W] x [0..GRID_H]
   clampCamera(cam: CameraState, cssW: number, cssH: number): CameraState {
-    const zoom = clamp(cam.zoom, 1, 4.5);
+    const zoom = clamp(cam.zoom, 1, 18); // tranche 7: 4x more zoom (was 4.5)
     const coverScale = Math.max(cssW / GRID_W, cssH / GRID_H) * zoom;
     const halfViewW = Math.min(GRID_W * 0.5, (cssW * 0.5) / coverScale);
     const halfViewH = Math.min(GRID_H * 0.5, (cssH * 0.5) / coverScale);

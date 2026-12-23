@@ -312,7 +312,11 @@ export interface SplashParticle {
   color: string;
   material?: Material;
   organic?: number;
+  /** Legacy combined mineral load (pre-tranche-7 snapshots); split
+   * into mineralN/mineralP at the documented 72:28 ratio on restore. */
   mineral?: number;
+  mineralN?: number;
+  mineralP?: number;
 }
 
 export interface SporeParticle {
@@ -342,10 +346,20 @@ export interface HyphaNode {
   phase: HyphaPhase;
   dockedPlantId: number | null;
   anastomosisTargetId: number | null;
-  /** Sim time the segment was created; renderer interpolates tip
-   * extension from this so hyphae grow smoothly instead of popping in
-   * whole. Render-only: never read by simulation logic. */
+  /** Sim time the segment was created. */
   bornAt?: number;
+  /** Branch order: 0 = main axis/cord, higher = finer laterals.
+   * Drives diameter taper and renderer detail. */
+  order?: number;
+  /** Segment length in cells (parent endpoint to this node). */
+  segLength?: number;
+  /** Tip extension progress 0..1, advanced in the model at a bounded
+   * tip speed. Children only spawn from (nearly) fully extended tips,
+   * so a new section never appears floating beyond its parent's drawn
+   * tip. Undefined in old snapshots = fully grown. */
+  growProgress?: number;
+  /** Perpendicular curvature offset for drawing (meander), in cells. */
+  bend?: number;
 }
 
 /** Render-only fading ghost of a regressed/severed hypha segment. */
@@ -385,6 +399,8 @@ export interface FungalGenet {
   moistureOptimum: number;
   /** 0..1: boundary competitiveness against rival genets. */
   aggressiveness: number;
+  /** Soil pH this genet forages/grows best at (fungi are acid-tolerant). */
+  phOptimum: number;
   /** Lifecycle: dormant spore -> germinating -> established network.
    * Presets and the spore brush start genets as spores with no hyphae;
    * germination needs suitable moisture/organic/host conditions. A
@@ -398,8 +414,10 @@ export interface FungalGenet {
   age: number;
   /** Mobile carbon reserve available for maintenance/growth/fruiting. */
   reserveCarbon: number;
-  /** Nutrients captured from soil/decomposition, awaiting delivery. */
-  nutrientPool: number;
+  /** Nitrogen captured from soil/decomposition, awaiting delivery. */
+  nitrogenPool: number;
+  /** Phosphorus captured (mined) from soil, awaiting delivery. */
+  phosphorusPool: number;
   /** Water absorbed from wet soil, awaiting delivery to dry roots. */
   waterPool: number;
   /** Structural carbon in living hyphae (maintained with node count). */
@@ -409,7 +427,8 @@ export interface FungalGenet {
   // Cumulative trade/economy totals for diagnostics.
   carbonReceived: number;
   carbonSubsidised: number;
-  nutrientsDelivered: number;
+  nitrogenDelivered: number;
+  phosphorusDelivered: number;
   waterDelivered: number;
   saprotrophicCarbon: number;
   maintenancePaid: number;
@@ -493,6 +512,13 @@ export interface RootNode {
   isTip: boolean;
   age: number;
   mycorrhizal: boolean;
+  /** Branch order: 0 = structural axis, higher = finer laterals/rootlets. */
+  order?: number;
+  /** Segment length in cells. */
+  segLength?: number;
+  /** Tip extension progress 0..1 (model-advanced, bounded tip speed). */
+  growProgress?: number;
+  bornAt?: number;
 }
 
 export interface Plant {
@@ -507,12 +533,14 @@ export interface Plant {
   energy: number;
   /** Stored water in budget units (1 = one saturated soil cell). */
   waterBuffer: number;
-  /** Stored nutrients in budget units, not yet built into tissue. */
-  nutrientBuffer: number;
+  /** Stored nitrogen/phosphorus in budget units, not yet in tissue. */
+  nitrogenBuffer: number;
+  phosphorusBuffer: number;
   /** Living carbon biomass in budget units. */
   biomass: number;
-  /** Nutrients already incorporated into tissue, returned on litterfall/death. */
-  nutrientStore: number;
+  /** N/P already incorporated into tissue, returned on litterfall/death. */
+  nitrogenStore: number;
+  phosphorusStore: number;
   /** Species lifespan in sim-seconds; senescence ramps up near it. */
   lifespan: number;
   /** Current combined stress, 0 (none) .. 1 (lethal if sustained). */
@@ -521,10 +549,16 @@ export interface Plant {
   /** Waterlogging/anoxia stress from sustained root-zone saturation. */
   stressWaterlogging: number;
   stressNutrient: number;
+  /** pH stress from root-zone pH away from the species optimum. */
+  stressPh: number;
+  /** Mean root-zone soil pH at last plant tick (derived). */
+  rootPh: number;
+  /** Which nutrient currently Liebig-limits this plant (derived). */
+  limitingNutrient: 'nitrogen' | 'phosphorus' | 'balanced';
   stressLight: number;
   stressAge: number;
   /** Cumulative stress exposure by cause, used to attribute death. */
-  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number; shade: number };
+  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number; shade: number; ph: number };
   /** Absolute light intercepted at this plant's leaves last light tick
    * (~0..1.12, fraction-of-full-sun scale; derived, recomputed). */
   interceptedLight: number;
@@ -537,7 +571,8 @@ export interface Plant {
   fungalSupport: number;
   fungalCarbonPaid: number;
   fungalCarbonReceived: number;
-  fungalNutrientsReceived: number;
+  fungalNitrogenReceived: number;
+  fungalPhosphorusReceived: number;
   fungalWaterReceived: number;
   maturity: number;
   maxNodes: number;
@@ -804,7 +839,8 @@ export interface ProbeReading {
   materialLabel: string;
   moisture: number;
   organic: number;
-  nutrients: number;
+  nitrogen: number;
+  phosphorus: number;
   compaction: number;
   mycelium: number;
   ph: number;
@@ -814,11 +850,11 @@ export interface ProbeReading {
   light: number;
 }
 
-export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence' | 'shade';
+export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence' | 'shade' | 'ph';
 
 /** Resources tracked by the closed-budget ledger. Biomass is the living
  * plant-carbon subset of the carbon budget, tracked as its own sub-ledger. */
-export type BudgetResource = 'water' | 'carbon' | 'nutrients' | 'biomass';
+export type BudgetResource = 'water' | 'carbon' | 'nitrogen' | 'phosphorus' | 'biomass';
 
 export interface ResourceBudgetMetrics {
   /** Storage when the world was created/restored (budget units). */
@@ -866,7 +902,8 @@ export interface SimMetrics {
   incomingLight: number;
   fungalBiomass: number;
   fungalReserve: number;
-  fungalNutrientPool: number;
+  fungalNitrogenPool: number;
+  fungalPhosphorusPool: number;
   fungalWaterPool: number;
   /** Per-genet diagnostics, largest structural biomass first. */
   genets: FungalGenet[];
@@ -885,8 +922,12 @@ export interface SimMetrics {
   pollinatorCount: number;
   avgMoisture: number;
   avgOrganic: number;
-  avgNutrients: number;
+  avgNitrogen: number;
+  avgPhosphorus: number;
   avgPh: number;
+  /** Plants currently Liebig-limited by N / by P. */
+  nitrogenLimitedPlants: number;
+  phosphorusLimitedPlants: number;
   surfaceWaterVol: number;
   /** Mean surface-water depth per column, in cells. */
   floodDepth: number;

@@ -32,7 +32,7 @@ import {
 const LAYERS: Array<{ id: ViewLayer; label: string }> = [
   { id: 'natural', label: 'Natural' },
   { id: 'moisture', label: 'Moisture' },
-  { id: 'nutrients', label: 'Nutrients' },
+  { id: 'nutrients', label: 'N/P' },
   { id: 'mycelium', label: 'Mycelium' },
   { id: 'strata', label: 'Strata' },
   { id: 'ph', label: 'pH' },
@@ -49,8 +49,8 @@ const LAYER_LEGENDS: Record<
     gradient: 'linear-gradient(90deg, #34312e 0%, #1c94ce 65%, #96e0f5 100%)',
   },
   nutrients: {
-    left: 'Depleted',
-    right: 'Bioavailable',
+    left: 'Depleted / P-scarce',
+    right: 'N+P bioavailable',
     gradient: 'linear-gradient(90deg, #262426 0%, #b87e34 50%, #60ca76 100%)',
   },
   mycelium: {
@@ -110,7 +110,8 @@ const INITIAL_METRICS: SimMetrics = {
   incomingLight: 0,
   fungalBiomass: 0,
   fungalReserve: 0,
-  fungalNutrientPool: 0,
+  fungalNitrogenPool: 0,
+  fungalPhosphorusPool: 0,
   fungalWaterPool: 0,
   genets: [],
   wormCount: 0,
@@ -136,7 +137,10 @@ const INITIAL_METRICS: SimMetrics = {
   pollinatorCount: 0,
   avgMoisture: 0,
   avgOrganic: 0,
-  avgNutrients: 0,
+  avgNitrogen: 0,
+  avgPhosphorus: 0,
+  nitrogenLimitedPlants: 0,
+  phosphorusLimitedPlants: 0,
   avgPh: 6.4,
   surfaceWaterVol: 0,
   floodDepth: 0,
@@ -146,12 +150,13 @@ const INITIAL_METRICS: SimMetrics = {
   budgets: {
     water: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
     carbon: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
-    nutrients: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+    nitrogen: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
+    phosphorus: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
     biomass: { initial: 0, storage: 0, input: 0, output: 0, closureError: 0, closureRelative: 0 },
   },
   budgetFluxes: {},
   plantDeaths: 0,
-  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 },
+  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 },
   avgPlantHealth: 1,
   totalBiomass: 0,
 };
@@ -340,7 +345,7 @@ export default function App() {
       if (!renderer) return;
       const cur = renderer.clampCamera(cameraRef.current, w, h);
       const worldBefore = renderer.screenToWorld(sx, sy, w, h, cur);
-      const nextZoom = Math.min(4.5, Math.max(1, cur.zoom * factor));
+      const nextZoom = Math.min(18, Math.max(1, cur.zoom * factor));
       const nextScale = Math.max(w / GRID_W, h / GRID_H) * nextZoom;
       const nextPanX = worldBefore.x - (sx - w * 0.5) / nextScale;
       const nextPanY = worldBefore.y - (sy - h * 0.5) / nextScale;
@@ -885,7 +890,7 @@ export default function App() {
         const midX = (pts[0].x + pts[1].x) * 0.5;
         const midY = (pts[0].y + pts[1].y) * 0.5;
         if (pinchStartDistRef.current > 8) {
-          const targetZoom = Math.min(4.5, Math.max(1, pinchStartZoomRef.current * (dist / pinchStartDistRef.current)));
+          const targetZoom = Math.min(18, Math.max(1, pinchStartZoomRef.current * (dist / pinchStartDistRef.current)));
           const { w, h } = stageSizeRef.current;
           const worldBefore = renderer.screenToWorld(midX, midY, w, h, cameraRef.current);
           const nextScale = Math.max(w / GRID_W, h / GRID_H) * targetZoom;
@@ -1237,8 +1242,10 @@ export default function App() {
             <span className="text-right font-mono tabular-nums text-[#9ed0e4]">{probe.moisture}%</span>
             <span className="text-[#8e978e]">Organic</span>
             <span className="text-right font-mono tabular-nums text-[#cfa878]">{probe.organic}%</span>
-            <span className="text-[#8e978e]">Nutrients</span>
-            <span className="text-right font-mono tabular-nums text-[#8ecf96]">{probe.nutrients}%</span>
+            <span className="text-[#8e978e]">Nitrogen</span>
+            <span className="text-right font-mono tabular-nums text-[#8ecf96]">{probe.nitrogen}%</span>
+            <span className="text-[#8e978e]">Phosphorus</span>
+            <span className="text-right font-mono tabular-nums text-[#e0a8d8]">{probe.phosphorus}%</span>
             <span className="text-[#8e978e]">Mycelium</span>
             <span className="text-right font-mono tabular-nums text-[#e6d7ae]">{probe.mycelium}%</span>
             <span className="text-[#8e978e]">pH</span>

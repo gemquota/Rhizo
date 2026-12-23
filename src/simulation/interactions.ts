@@ -11,6 +11,7 @@ import type { TerrariumEngine } from './engine';
 import { clamp, MAX_RAIN, MAX_SPLASH, HYPHA_CARBON } from './constants';
 import { Material, MATERIAL_LABELS, BrushTool, PlantSpecies, ProbeReading } from './types';
 import { SCALE } from './scale';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 
 // ---------------- BRUSH TOOLS & PROBE ----------------
 
@@ -58,11 +59,13 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
           color: mat === Material.Sand ? '#c0a276' : mat === Material.Clay ? '#957253' : '#5e4b39',
           material: mat,
           organic: brushOrganic,
-          mineral: 0.35,
+          mineralN: 0.35 * NITROGEN_SHARE,
+          mineralP: 0.35 * PHOSPHORUS_SHARE,
           water: 0.18,
         });
         engine.recordFlux('carbon', 'brushSediment', brushOrganic, 'in');
-        engine.recordFlux('nutrients', 'brushSediment', 0.35, 'in');
+        engine.recordFlux('nitrogen', 'brushSediment', 0.35 * NITROGEN_SHARE, 'in');
+        engine.recordFlux('phosphorus', 'brushSediment', 0.35 * PHOSPHORUS_SHARE, 'in');
         engine.recordFlux('water', 'brushSediment', 0.18, 'in');
       }
     }
@@ -81,11 +84,13 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
           color: engine.rng.ecology.next() < 0.5 ? '#82613b' : '#5d6b3d',
           material: Material.Litter,
           organic: 0.96,
-          mineral: 0.52,
+          mineralN: 0.52 * NITROGEN_SHARE,
+          mineralP: 0.52 * PHOSPHORUS_SHARE,
           water: 0.1,
         });
         engine.recordFlux('carbon', 'brushLitter', 0.96, 'in');
-        engine.recordFlux('nutrients', 'brushLitter', 0.52, 'in');
+        engine.recordFlux('nitrogen', 'brushLitter', 0.52 * NITROGEN_SHARE, 'in');
+        engine.recordFlux('phosphorus', 'brushLitter', 0.52 * PHOSPHORUS_SHARE, 'in');
         engine.recordFlux('water', 'brushLitter', 0.1, 'in');
       }
     }
@@ -93,7 +98,8 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     const r = 6;
     let removedWater = 0;
     let removedCarbon = 0;
-    let removedNutrients = 0;
+    let removedNitrogen = 0;
+    let removedPhosphorus = 0;
     for (let dy = -r; dy <= r; dy++) {
       for (let dx = -r; dx <= r; dx++) {
         if (dx * dx + dy * dy <= r * r) {
@@ -104,11 +110,13 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
             if (engine.material[i] !== Material.Bedrock && engine.material[i] !== Material.Air) {
               removedWater += engine.moisture[i];
               removedCarbon += engine.organic[i];
-              removedNutrients += engine.nutrients[i];
+              removedNitrogen += engine.nitrogen[i];
+              removedPhosphorus += engine.phosphorus[i];
               engine.material[i] = Material.Air;
               engine.moisture[i] = 0;
               engine.organic[i] = 0;
-              engine.nutrients[i] = 0;
+              engine.nitrogen[i] = 0;
+              engine.phosphorus[i] = 0;
             }
           }
         }
@@ -171,7 +179,8 @@ export function applyBrush(engine: TerrariumEngine, tool: BrushTool, gx: number,
     }
     engine.recordFlux('water', 'brushExcavate', removedWater, 'out');
     engine.recordFlux('carbon', 'brushExcavate', removedCarbon, 'out');
-    engine.recordFlux('nutrients', 'brushExcavate', removedNutrients, 'out');
+    engine.recordFlux('nitrogen', 'brushExcavate', removedNitrogen, 'out');
+    engine.recordFlux('phosphorus', 'brushExcavate', removedPhosphorus, 'out');
     engine.recomputeSurfaceHeights();
     engine.solidCells = engine.countSolidCells();
     engine.soilDirty = true;
@@ -206,7 +215,8 @@ export function probeAt(engine: TerrariumEngine, gx: number, gy: number): ProbeR
     materialLabel: MATERIAL_LABELS[mat],
     moisture: Math.round(engine.moisture[i] * 100),
     organic: Math.round(engine.organic[i] * 100),
-    nutrients: Math.round(engine.nutrients[i] * 100),
+    nitrogen: Math.round(engine.nitrogen[i] * 100),
+    phosphorus: Math.round(engine.phosphorus[i] * 100),
     compaction: Math.round(engine.compaction[i] * 100),
     mycelium: Math.round(engine.myceliumField[i] * 100),
     ph: Math.round(engine.phField[i] * 10) / 10,

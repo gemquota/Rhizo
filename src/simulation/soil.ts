@@ -10,6 +10,13 @@
 import type { TerrariumEngine } from './engine';
 import { clamp, SURFACE_PERM, PERCOLATION_PERM, TREE_SPECIES_SET } from './constants';
 import { Material } from './types';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE, decompositionPhFactor, fungalPhResponse } from './chemistry';
+
+/** Field capacity by Material id: moisture above this is drainable
+ * gravitational water. Sand sheds fast, clay holds, litter sponges. */
+const FIELD_CAPACITY = [1, 1, 0.62, 0.26, 0.46, 0.55];
+/** Drainage permeability by Material id (texture term). */
+const DRAIN_PERM = [0, 0, 0.32, 1.0, 0.62, 0.8];
 
 export function updateHydrology(engine: TerrariumEngine, dt: number): void {
   const MAT_AIR = Material.Air, MAT_BEDROCK = Material.Bedrock;
@@ -17,7 +24,8 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
   const H = engine.height;
   const material = engine.material;
   const moisture = engine.moisture;
-  const nutrients = engine.nutrients;
+  const nitrogen = engine.nitrogen;
+  const phosphorus = engine.phosphorus;
   const compaction = engine.compaction;
   const burrowField = engine.burrowField;
   const surfaceY = engine.surfaceY;
@@ -25,7 +33,7 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
   const tempMul = 0.4 + (engine.params.temperature / 100) * 1.3;
   const evap = (engine.params.evaporation / 100) * (0.012 + (engine.params.sunlight / 100) * 0.025) * tempMul * dt;
   const infilMul = 0.3 + (engine.params.infiltrationRate / 100) * 1.5;
-  const drainMul = (engine.params.drainageRate / 100) * 0.08 * dt;
+  const drainRate = Math.pow(engine.params.drainageRate / 100, 1.25) * 0.0065; // /sim-second at full texture
   const leachMul = (engine.params.nutrientLeaching / 100) * 0.25;
   const cloudMul = engine.params.cloudCover > 70 ? 0.55 : 1;
   // Aggregated ledger totals for this tick (recording per cell would be
@@ -33,9 +41,11 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
   let evaporationOut = 0;
   let edgeRunoffOut = 0;
   let drainageOut = 0;
-  let leachingOut = 0;
+  let drainageNitrogenOut = 0;
+  let drainagePhosphorusOut = 0;
   let runoffOut = 0;
-  let leachingInternal = 0;
+  let leachingInternalN = 0;
+  let leachingInternalP = 0;
 
   // 1. Shallow surface water equalization (conserving transfers)
   for (let pass = 0; pass < 4; pass++) {
@@ -140,13 +150,19 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
           if (move > 0) {
             moisture[i] -= move;
             moisture[bi] += move;
-            // Leached nutrients move with the water, limited by the
-            // receiving cell's capacity; the rest stays put.
-            const nMove = Math.min(move * nutrients[i] * leachMul, nutrients[i], 1 - nutrients[bi]);
+            // Leached nutrients move with the water: nitrogen is
+            // mobile, phosphorus is sorbed and barely moves (tranche 7).
+            const nMove = Math.min(move * nitrogen[i] * leachMul, nitrogen[i], 1 - nitrogen[bi]);
             if (nMove > 0) {
-              nutrients[i] -= nMove;
-              nutrients[bi] += nMove;
-              leachingInternal += nMove;
+              nitrogen[i] -= nMove;
+              nitrogen[bi] += nMove;
+              leachingInternalN += nMove;
+            }
+            const pMove = Math.min(move * phosphorus[i] * leachMul * 0.07, phosphorus[i], 1 - phosphorus[bi]);
+            if (pMove > 0) {
+              phosphorus[i] -= pMove;
+              phosphorus[bi] += pMove;
+              leachingInternalP += pMove;
             }
             dirty = true;
           }
@@ -162,18 +178,39 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
             dirty = true;
           }
         }
-      } else if (bmat === MAT_BEDROCK && m > (mat === MAT_BEDROCK ? 0.3 : 0.65)) {
-        // Drainage out of the profile over bedrock, carrying nutrients.
-        const drained = Math.min(drainMul, Math.max(0, m - 0.1));
-        if (drained > 0) {
-          moisture[i] -= drained;
-          drainageOut += drained;
-          const nDrained = Math.min(nutrients[i], drained * nutrients[i] * leachMul * 2);
-          if (nDrained > 0) {
-            nutrients[i] -= nDrained;
-            leachingOut += nDrained;
+      }
+      // Drainage (tranche 7): gravitational water above field capacity
+      // percolates out of the profile. Before this, drainage only fired
+      // on a bedrock-adjacent cell above 0.65 moisture — a sweep showed
+      // drainageRate 0 vs 100 bit-identical. Rate scales with the
+      // slider, texture permeability, compaction (sealed soil drains
+      // slowly), burrows (macropores drain fast) and depth (surface
+      // cells keep their water for roots; deep profile sheds). The
+      // outflow carries dissolved nitrogen (leaching coupling) and
+      // almost no phosphorus. dt*2: each row is visited every other
+      // hydrology tick.
+      if (drainRate > 0 && mat !== MAT_BEDROCK) {
+        const depth = y - surfaceY[x];
+        const excess = moisture[i] - FIELD_CAPACITY[mat];
+        if (depth >= 3 && excess > 0) {
+          const depthFactor = Math.min(1, 0.35 + depth / 26);
+          const k = drainRate * DRAIN_PERM[mat] * (1 - compaction[i] * 0.55 + burrowField[i] * 0.7) * depthFactor;
+          const drained = Math.min(excess, excess * k * dt * 2);
+          if (drained > 0) {
+            moisture[i] -= drained;
+            drainageOut += drained;
+            const nDrained = Math.min(nitrogen[i], drained * nitrogen[i] * (0.9 + leachMul * 5.0));
+            if (nDrained > 0) {
+              nitrogen[i] -= nDrained;
+              drainageNitrogenOut += nDrained;
+            }
+            const pDrained = Math.min(phosphorus[i], drained * phosphorus[i] * leachMul * 0.12);
+            if (pDrained > 0) {
+              phosphorus[i] -= pDrained;
+              drainagePhosphorusOut += pDrained;
+            }
+            dirty = true;
           }
-          dirty = true;
         }
       }
 
@@ -209,8 +246,10 @@ export function updateHydrology(engine: TerrariumEngine, dt: number): void {
   if (edgeRunoffOut > 0) engine.recordFluxKey('water.edgeRunoff', 'water', edgeRunoffOut, 'out');
   if (drainageOut > 0) engine.recordFluxKey('water.drainage', 'water', drainageOut, 'out');
   if (runoffOut > 0) engine.recordFluxKey('water.runoff', 'water', runoffOut, 'out');
-  if (leachingOut > 0) engine.recordFluxKey('nutrients.leaching', 'nutrients', leachingOut, 'out');
-  if (leachingInternal > 0) engine.recordFluxKey('nutrients.leachingDownProfile', 'nutrients', leachingInternal, 'internal');
+  if (drainageNitrogenOut > 0) engine.recordFluxKey('nitrogen.drainageLeaching', 'nitrogen', drainageNitrogenOut, 'out');
+  if (drainagePhosphorusOut > 0) engine.recordFluxKey('phosphorus.drainageLeaching', 'phosphorus', drainagePhosphorusOut, 'out');
+  if (leachingInternalN > 0) engine.recordFluxKey('nitrogen.leachingDownProfile', 'nitrogen', leachingInternalN, 'internal');
+  if (leachingInternalP > 0) engine.recordFluxKey('phosphorus.leachingDownProfile', 'phosphorus', leachingInternalP, 'internal');
   if (dirty) engine.soilDirty = true;
 }
 
@@ -221,7 +260,8 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
   const material = engine.material;
   const moisture = engine.moisture;
   const organic = engine.organic;
-  const nutrients = engine.nutrients;
+  const nitrogen = engine.nitrogen;
+  const phosphorus = engine.phosphorus;
   const compaction = engine.compaction;
   const phField = engine.phField;
   const oxygenField = engine.oxygenField;
@@ -238,9 +278,11 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
   const phLerp = dt * 0.12;
   let changed = false;
   let weatheringIn = 0;
+  let rainNitrogenIn = 0;
   let decompositionCarbonOut = 0;
   let decompositionCaptured = 0;
-  let mineralisationIn = 0;
+  let mineralisationN = 0;
+  let mineralisationP = 0;
   let humusTransfer = 0;
   const genetById = engine.genets.length
     ? new Map(engine.genets.map((g) => [g.id, g]))
@@ -280,18 +322,33 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
       const eqOxy = eqOxyRaw < 0.05 ? 0.05 : eqOxyRaw > 1 ? 1 : eqOxyRaw;
       oxygenField[i] = oxygenField[i] + (eqOxy - oxygenField[i]) * oxyLerp;
 
-      // Slow pH drift toward target pH (shifted slightly acidic by humus & hyphae)
-      const localPhRaw = targetPh - org * 0.65 - myc * 0.25 + (mat === MAT_CLAY ? 0.35 : 0);
+      // Slow pH drift toward target pH (shifted acidic by humus &
+      // hyphae, buffered alkaline by clay; heavy drainage/leaching
+      // strips base cations and acidifies the profile over time).
+      const localPhRaw =
+        targetPh - org * 0.65 - myc * 0.25 + (mat === MAT_CLAY ? 0.35 : 0) -
+        (engine.params.drainageRate / 100) * (engine.params.nutrientLeaching / 100) * 0.45;
       const localPhGoal = localPhRaw < 4.0 ? 4.0 : localPhRaw > 8.5 ? 8.5 : localPhRaw;
       phField[i] = phField[i] + (localPhGoal - phField[i]) * phLerp;
 
-      if ((mat === MAT_CLAY || mat === MAT_SAND) && m > 0.2 && nutrients[i] < 0.45) {
-        // Mineral weathering: an accounted nutrient input, scaled so the
-        // whole profile does not saturate in minutes. (addToField inlined)
-        const wanted = weatherMul * m * dt * 0.012;
-        const added = Math.min(Math.max(0, 1 - nutrients[i]), wanted);
-        nutrients[i] += added;
-        weatheringIn += wanted - (wanted - added);
+      if ((mat === MAT_CLAY || mat === MAT_SAND) && m > 0.2 && phosphorus[i] < 0.3) {
+        // Mineral weathering is the phosphorus source (apatite in clay/
+        // sand): an accounted P input, faster in acid soil where
+        // mineral dissolution is quicker. Nitrogen has no mineral
+        // source — it comes from decomposition, fauna and rain.
+        const acidBoost = clamp(1.35 - (phField[i] - 4.5) * 0.14, 0.75, 1.35);
+        const wanted = weatherMul * m * dt * 0.012 * PHOSPHORUS_SHARE * 2.0 * acidBoost;
+        const added = Math.min(Math.max(0, 1 - phosphorus[i]), wanted);
+        phosphorus[i] += added;
+        weatheringIn += added;
+      }
+      if (y === surfaceY[x] && engine.params.rainfall > 0 && nitrogen[i] < 0.85) {
+        // Wet deposition: rain carries a little fixed nitrogen into
+        // the surface cell (accounted input, scaled by rainfall).
+        const wanted = (engine.params.rainfall / 100) * dt * 0.000012;
+        const added = Math.min(Math.max(0, 1 - nitrogen[i]), wanted);
+        nitrogen[i] += added;
+        rainNitrogenIn += added;
       }
 
       if (org > 0.04 && m > 0.16) {
@@ -299,8 +356,14 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
         // and a stoichiometric fraction of the decomposed matter releases
         // plant-available nutrients. The rate scale keeps soil carbon
         // turnover on a ~1000 sim-second timescale rather than minutes.
+        // pH coupling: bacterial decomposition peaks near neutral,
+        // the fungal share is acid-tolerant — acid soil decomposes
+        // slower overall and more through the mycelium.
+        const ph = phField[i];
         const rate =
-          (0.008 * humusMul + myc * 0.06 * decompMul * mycMul) * m * (0.4 + oxygenField[i] * 0.8);
+          (0.008 * humusMul * decompositionPhFactor(ph) +
+            myc * 0.06 * decompMul * mycMul * fungalPhResponse(ph)) *
+          m * (0.4 + oxygenField[i] * 0.8);
         const decomposed = Math.min(org, rate * dt * 0.006);
         if (decomposed > 0) {
           organic[i] -= decomposed;
@@ -331,17 +394,25 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
               decompositionCaptured += captured;
               const poolRoom = Math.max(
                 0,
-                0.35 + owner.nodeCount * 0.0009 - owner.nutrientPool,
+                0.35 + owner.nodeCount * 0.0009 - owner.nitrogenPool - owner.phosphorusPool,
               );
               capturedNutrients = Math.min(decomposed * 0.55 * captureFrac, poolRoom);
-              owner.nutrientPool += capturedNutrients;
+              owner.nitrogenPool += capturedNutrients * NITROGEN_SHARE;
+              owner.phosphorusPool += capturedNutrients * PHOSPHORUS_SHARE;
             }
           }
           decompositionCarbonOut += decomposed - captured;
+          // Mineralisation releases N and P at tissue ratio; the
+          // genet-captured share is already in its pools.
           const nutrientYield = decomposed * 0.55 - capturedNutrients;
-          const nutrientAdded = Math.min(Math.max(0, 1 - nutrients[i]), nutrientYield);
-          nutrients[i] += nutrientAdded;
-          mineralisationIn += capturedNutrients + nutrientYield - (nutrientYield - nutrientAdded);
+          const nYield = nutrientYield * NITROGEN_SHARE + capturedNutrients * NITROGEN_SHARE;
+          const pYield = nutrientYield * PHOSPHORUS_SHARE + capturedNutrients * PHOSPHORUS_SHARE;
+          const nAdded = Math.min(Math.max(0, 1 - nitrogen[i]), nutrientYield * NITROGEN_SHARE);
+          const pAdded = Math.min(Math.max(0, 1 - phosphorus[i]), nutrientYield * PHOSPHORUS_SHARE);
+          nitrogen[i] += nAdded;
+          phosphorus[i] += pAdded;
+          mineralisationN += nYield - (nutrientYield * NITROGEN_SHARE - nAdded);
+          mineralisationP += pYield - (nutrientYield * PHOSPHORUS_SHARE - pAdded);
           const orgNow = organic[i];
           if (mat === MAT_LITTER && myc > 0.2 && orgNow < 0.62 && engine.rng.ecology.next() < 0.02 * dt * decompMul) {
             // Humified litter becomes loam, keeping whatever carbon remains.
@@ -375,7 +446,8 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
     }
   }
 
-  if (weatheringIn > 0) engine.recordFluxKey('nutrients.mineralWeathering', 'nutrients', weatheringIn, 'in');
+  if (weatheringIn > 0) engine.recordFluxKey('phosphorus.mineralWeathering', 'phosphorus', weatheringIn, 'in');
+  if (rainNitrogenIn > 0) engine.recordFluxKey('nitrogen.rainDeposition', 'nitrogen', rainNitrogenIn, 'in');
   if (decompositionCarbonOut > 0) {
     engine.recordFluxKey('carbon.decompositionRespired', 'carbon', decompositionCarbonOut * 0.7, 'out');
     engine.recordFluxKey('carbon.decompositionMineralised', 'carbon', decompositionCarbonOut * 0.3, 'out');
@@ -383,7 +455,8 @@ export function updateBiogeochemistry(engine: TerrariumEngine, dt: number): void
   if (decompositionCaptured > 0) {
     engine.recordFluxKey('carbon.fungalSaprotrophy', 'carbon', decompositionCaptured, 'internal');
   }
-  if (mineralisationIn > 0) engine.recordFluxKey('nutrients.decomposition', 'nutrients', mineralisationIn, 'in');
+  if (mineralisationN > 0) engine.recordFluxKey('nitrogen.decomposition', 'nitrogen', mineralisationN, 'in');
+  if (mineralisationP > 0) engine.recordFluxKey('phosphorus.decomposition', 'phosphorus', mineralisationP, 'in');
   if (humusTransfer > 0) engine.recordFluxKey('carbon.illuviation', 'carbon', humusTransfer, 'internal');
 
   // Recompute column root stabilization across all flora (bigger trees

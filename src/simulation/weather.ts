@@ -12,6 +12,7 @@ import { clamp, lerp, MAX_HYPHAE, MAX_RAIN, MAX_SPLASH, MAX_SURFACE_WATER, FLOOD
 import { Material, RainDrop, SplashParticle } from './types';
 import { SCALE } from './scale';
 import { tryGerminate } from './plants';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 
 /** Target mean sheet depth (cells) at a sim time; smoothstep ramps. */
 export function floodTargetDepth(engine: TerrariumEngine, simTime: number): number {
@@ -63,7 +64,8 @@ export function updateFloodCycle(engine: TerrariumEngine, dt: number): void {
     const organicPerCell = 0.0016 * dt;
     const nutrientPerCell = 0.0013 * dt;
     let organicOverflow = 0;
-    let nutrientOverflow = 0;
+    let nitrogenOverflow = 0;
+    let phosphorusOverflow = 0;
     let cells = 0;
     for (let x = 0; x < W; x++) {
       const sy = engine.surfaceY[x];
@@ -72,12 +74,15 @@ export function updateFloodCycle(engine: TerrariumEngine, dt: number): void {
       if (engine.material[i] === Material.Air || engine.material[i] === Material.Bedrock) continue;
       cells++;
       organicOverflow += engine.addToField(engine.organic, i, organicPerCell);
-      nutrientOverflow += engine.addToField(engine.nutrients, i, nutrientPerCell);
+      nitrogenOverflow += engine.addToField(engine.nitrogen, i, nutrientPerCell * NITROGEN_SHARE);
+      phosphorusOverflow += engine.addToField(engine.phosphorus, i, nutrientPerCell * PHOSPHORUS_SHARE);
     }
     engine.recordFluxKey('carbon.floodSediment', 'carbon', organicPerCell * cells, 'in');
-    engine.recordFluxKey('nutrients.floodSediment', 'nutrients', nutrientPerCell * cells, 'in');
+    engine.recordFluxKey('nitrogen.floodSediment', 'nitrogen', nutrientPerCell * NITROGEN_SHARE * cells, 'in');
+    engine.recordFluxKey('phosphorus.floodSediment', 'phosphorus', nutrientPerCell * PHOSPHORUS_SHARE * cells, 'in');
     if (organicOverflow > 0) engine.recordFluxKey('carbon.clampOverflow', 'carbon', organicOverflow, 'out');
-    if (nutrientOverflow > 0) engine.recordFluxKey('nutrients.clampOverflow', 'nutrients', nutrientOverflow, 'out');
+    if (nitrogenOverflow > 0) engine.recordFluxKey('nitrogen.clampOverflow', 'nitrogen', nitrogenOverflow, 'out');
+    if (phosphorusOverflow > 0) engine.recordFluxKey('phosphorus.clampOverflow', 'phosphorus', phosphorusOverflow, 'out');
     engine.soilDirty = true;
   }
 }
@@ -124,12 +129,14 @@ export function updateRainAndSedimentFlux(engine: TerrariumEngine, dt: number): 
       color: mat === Material.Sand ? '#b5976d' : mat === Material.Clay ? '#8f6f52' : '#5e4b39',
       material: mat,
       organic: sedOrganic,
-      mineral: 0.36,
+      mineralN: 0.36 * NITROGEN_SHARE,
+      mineralP: 0.36 * PHOSPHORUS_SHARE,
       water: 0.18,
     });
     // Aeolian/fluvial sediment is an external input to all three pools.
     engine.recordFlux('carbon', 'sedimentInput', sedOrganic, 'in');
-    engine.recordFlux('nutrients', 'sedimentInput', 0.36, 'in');
+    engine.recordFlux('nitrogen', 'sedimentInput', 0.36 * NITROGEN_SHARE, 'in');
+    engine.recordFlux('phosphorus', 'sedimentInput', 0.36 * PHOSPHORUS_SHARE, 'in');
     engine.recordFlux('water', 'sedimentInput', 0.18, 'in');
   }
 
@@ -204,12 +211,14 @@ export function handleRainImpact(engine: TerrariumEngine, gx: number, sy: number
     if (engine.rng.weather.next() < prob && engine.splashes.length < MAX_SPLASH) {
       const mat = engine.material[i] as Material;
       const org = engine.organic[i];
-      const min = engine.nutrients[i];
+      const minN = engine.nitrogen[i];
+      const minP = engine.phosphorus[i];
       const wet = engine.moisture[i];
       engine.material[i] = Material.Air;
       engine.moisture[i] = 0;
       engine.organic[i] = 0;
-      engine.nutrients[i] = 0;
+      engine.nitrogen[i] = 0;
+      engine.phosphorus[i] = 0;
       engine.compaction[i] = 0;
       engine.surfaceY[gx] = Math.min(engine.height, sy + 1);
       engine.solidCells = Math.max(0, engine.solidCells - 1);
@@ -228,11 +237,13 @@ export function handleRainImpact(engine: TerrariumEngine, gx: number, sy: number
           mat === Material.Litter ? '#7c5c3a' : mat === Material.Loam ? '#574432' : mat === Material.Sand ? '#b5976d' : '#8f6f52',
         material: mat,
         organic: org,
-        mineral: min,
+        mineralN: minN,
+        mineralP: minP,
         water: wet,
       });
       engine.recordFlux('carbon', 'erosion', org, 'internal');
-      engine.recordFlux('nutrients', 'erosion', min, 'internal');
+      engine.recordFlux('nitrogen', 'erosion', minN, 'internal');
+      engine.recordFlux('phosphorus', 'erosion', minP, 'internal');
       engine.recordFlux('water', 'erosion', wet, 'internal');
     }
   }
@@ -242,7 +253,10 @@ export function handleRainImpact(engine: TerrariumEngine, gx: number, sy: number
 export function exportParticle(engine: TerrariumEngine, p: SplashParticle): void {
   if ((p.water ?? 0) > 0) engine.recordFlux('water', 'particleExport', p.water ?? 0, 'out');
   if ((p.organic ?? 0) > 0) engine.recordFlux('carbon', 'particleExport', p.organic ?? 0, 'out');
-  if ((p.mineral ?? 0) > 0) engine.recordFlux('nutrients', 'particleExport', p.mineral ?? 0, 'out');
+  const exportN = p.mineralN ?? (p.mineral ?? 0) * NITROGEN_SHARE;
+  const exportP = p.mineralP ?? (p.mineral ?? 0) * PHOSPHORUS_SHARE;
+  if (exportN > 0) engine.recordFlux('nitrogen', 'particleExport', exportN, 'out');
+  if (exportP > 0) engine.recordFlux('phosphorus', 'particleExport', exportP, 'out');
 }
 
 export function updateSplashes(engine: TerrariumEngine, dt: number): void {
@@ -291,7 +305,8 @@ export function updateSplashes(engine: TerrariumEngine, dt: number): void {
           gx,
           p.kind === 'sediment' ? (p.material ?? Material.Sand) : Material.Litter,
           p.organic ?? 0,
-          p.mineral ?? 0,
+          p.mineralN ?? (p.mineral ?? 0) * NITROGEN_SHARE,
+          p.mineralP ?? (p.mineral ?? 0) * PHOSPHORUS_SHARE,
           p.water ?? 0,
         );
         if (!deposited) exportParticle(engine, p);
@@ -301,7 +316,7 @@ export function updateSplashes(engine: TerrariumEngine, dt: number): void {
   }
 }
 
-export function depositParticle(engine: TerrariumEngine, gx: number, mat: Material, organic: number, mineral: number, water = 0): boolean {
+export function depositParticle(engine: TerrariumEngine, gx: number, mat: Material, organic: number, mineralN: number, mineralP: number, water = 0): boolean {
   let tx = gx;
   const reposeMax = Math.round(1 + (engine.params.angleOfRepose / 100) * 3);
   const maxDrop = mat === Material.Sand ? reposeMax : reposeMax + 1;
@@ -332,10 +347,12 @@ export function depositParticle(engine: TerrariumEngine, gx: number, mat: Materi
   }
   const waterOverflow = engine.addToField(engine.moisture, i, carriedWater);
   const organicOverflow = engine.addToField(engine.organic, i, organic);
-  const nutrientOverflow = engine.addToField(engine.nutrients, i, mineral);
+  const nitrogenOverflow = engine.addToField(engine.nitrogen, i, mineralN);
+  const phosphorusOverflow = engine.addToField(engine.phosphorus, i, mineralP);
   if (waterOverflow > 0) engine.recordFlux('water', 'clampOverflow', waterOverflow, 'out');
   if (organicOverflow > 0) engine.recordFlux('carbon', 'clampOverflow', organicOverflow, 'out');
-  if (nutrientOverflow > 0) engine.recordFlux('nutrients', 'clampOverflow', nutrientOverflow, 'out');
+  if (nitrogenOverflow > 0) engine.recordFlux('nitrogen', 'clampOverflow', nitrogenOverflow, 'out');
+  if (phosphorusOverflow > 0) engine.recordFlux('phosphorus', 'clampOverflow', phosphorusOverflow, 'out');
   engine.compaction[i] = mat === Material.Litter ? 0.05 : 0.22;
   engine.phField[i] = mat === Material.Litter ? 5.6 : engine.params.targetPh / 10;
   engine.oxygenField[i] = mat === Material.Litter ? 0.95 : 0.72;

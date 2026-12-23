@@ -56,11 +56,11 @@ test('mycelium economy bites: fungi on beats fungi off, with paid trade', () => 
   );
   // Trade is real and accounted: plants pay carbon, fungi deliver.
   assert.ok((onMetrics.budgetFluxes['carbon.fungalTrade'] ?? 0) > 0.5);
-  assert.ok((onMetrics.budgetFluxes['nutrients.fungalDelivery'] ?? 0) > 0.5);
+  assert.ok((onMetrics.budgetFluxes['nitrogen.fungalDelivery'] ?? 0) > 0.5);
   assert.ok((onMetrics.budgetFluxes['carbon.fungalSaprotrophy'] ?? 0) > 0.5);
   assert.ok((onMetrics.budgetFluxes['carbon.fungalMaintenance'] ?? 0) > 0.5);
   assert.equal(offMetrics.budgetFluxes['carbon.fungalTrade'] ?? 0, 0);
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     assert.ok(
       onMetrics.budgets[resource].closureRelative < 0.001,
       `${resource} budget closes with fungal pools (${onMetrics.budgets[resource].closureRelative})`,
@@ -106,7 +106,7 @@ test('genets compete territorially and never anastomose across genets', () => {
       engine.material[i] = Material.Loam;
       engine.moisture[i] = 0.68;
       engine.organic[i] = 0.72;
-      engine.nutrients[i] = 0.6;
+      engine.nitrogen[i] = 0.6;
     }
   }
   engine.recomputeSurfaceHeights();
@@ -152,7 +152,7 @@ test('seedlings receive nurse subsidy while mature hosts pay', () => {
   const mature = engine.plants.filter((p) => p.maturity >= 0.35);
   assert.ok(seedlings.length > 0 && mature.length > 0);
   assert.ok(
-    seedlings.reduce((s, p) => s + p.fungalNutrientsReceived, 0) > 0,
+    seedlings.reduce((s, p) => s + p.fungalNitrogenReceived + p.fungalPhosphorusReceived, 0) > 0,
     'seedlings receive fungal nutrients',
   );
   assert.ok(
@@ -208,7 +208,7 @@ test('genets survive clone and snapshot; pre-genet snapshots migrate', () => {
   assert.ok(migrated.genets.every((g) => g.nodeCount > 0 && Number.isFinite(g.reserveCarbon)));
   migrated.advanceFixedSteps(600);
   const metrics = migrated.computeMetrics();
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     assert.ok(metrics.budgets[resource].closureRelative < 0.001, `${resource} closure after migration`);
   }
 });

@@ -80,6 +80,7 @@ import { spawnArthropod as spawnArthropodImpl, spawnFaunaBrush as spawnFaunaBrus
 import { advancePlant as advancePlantImpl, killPlant as killPlantImpl, pushTreeNode as pushTreeNodeImpl, spawnPlant as spawnPlantImpl, spawnRootSegment as spawnRootSegmentImpl, spawnShootSegment as spawnShootSegmentImpl, tryGerminate as tryGerminateImpl, tryNaturalColonization as tryNaturalColonizationImpl, updatePlants as updatePlantsImpl } from './plants';
 import { applyBrush as applyBrushImpl, probeAt as probeAtImpl } from './interactions';
 import { updateLightField as updateLightFieldImpl } from './light';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 import { computeMetrics as computeMetricsImpl, restoreSnapshot as restoreSnapshotImpl, serializeSnapshot as serializeSnapshotImpl } from './snapshotIo';
 
 export {
@@ -106,7 +107,8 @@ export class TerrariumEngine {
   material: Uint8Array;
   moisture: Float32Array;
   organic: Float32Array;
-  nutrients: Float32Array;
+  nitrogen: Float32Array;
+  phosphorus: Float32Array;
   compaction: Float32Array;
   phField: Float32Array;      // 4.0..8.5
   oxygenField: Float32Array;  // 0..1 soil pore aeration
@@ -248,7 +250,8 @@ export class TerrariumEngine {
     this.material = new Uint8Array(this.size);
     this.moisture = new Float32Array(this.size);
     this.organic = new Float32Array(this.size);
-    this.nutrients = new Float32Array(this.size);
+    this.nitrogen = new Float32Array(this.size);
+    this.phosphorus = new Float32Array(this.size);
     this.compaction = new Float32Array(this.size);
     this.phField = new Float32Array(this.size);
     this.oxygenField = new Float32Array(this.size);
@@ -295,7 +298,8 @@ export class TerrariumEngine {
     copy.material = this.material.slice();
     copy.moisture = this.moisture.slice();
     copy.organic = this.organic.slice();
-    copy.nutrients = this.nutrients.slice();
+    copy.nitrogen = this.nitrogen.slice();
+    copy.phosphorus = this.phosphorus.slice();
     copy.compaction = this.compaction.slice();
     copy.phField = this.phField.slice();
     copy.oxygenField = this.oxygenField.slice();
@@ -433,7 +437,8 @@ export class TerrariumEngine {
     const totals = direction === 'in' ? this.ledger.inputs : this.ledger.outputs;
     if (resource === 'water') totals.water += amount;
     else if (resource === 'carbon') totals.carbon += amount;
-    else if (resource === 'nutrients') totals.nutrients += amount;
+    else if (resource === 'nitrogen') totals.nitrogen += amount;
+    else if (resource === 'phosphorus') totals.phosphorus += amount;
     else totals.biomass += amount;
   }
 
@@ -441,33 +446,38 @@ export class TerrariumEngine {
   budgetStorage(): Record<BudgetResource, number> {
     let water = 0;
     let carbon = 0;
-    let nutrients = 0;
+    let nitrogen = 0;
+    let phosphorus = 0;
     let biomass = 0;
     for (let i = 0; i < this.size; i++) {
       water += this.moisture[i];
       carbon += this.organic[i];
-      nutrients += this.nutrients[i];
+      nitrogen += this.nitrogen[i];
+      phosphorus += this.phosphorus[i];
     }
     for (let x = 0; x < this.width; x++) water += this.surfaceWater[x];
     for (const r of this.rain) water += r.water;
     for (const sp of this.splashes) {
       water += sp.water ?? 0;
       carbon += sp.organic ?? 0;
-      nutrients += sp.mineral ?? 0;
+      nitrogen += sp.mineralN ?? (sp.mineral ?? 0) * NITROGEN_SHARE;
+      phosphorus += sp.mineralP ?? (sp.mineral ?? 0) * PHOSPHORUS_SHARE;
     }
     for (const plant of this.plants) {
       water += plant.waterBuffer;
-      nutrients += plant.nutrientBuffer + plant.nutrientStore;
+      nitrogen += plant.nitrogenBuffer + plant.nitrogenStore;
+      phosphorus += plant.phosphorusBuffer + plant.phosphorusStore;
       carbon += plant.biomass;
       biomass += plant.biomass;
     }
     carbon += this.mushrooms.length * MUSHROOM_CARBON;
     for (const genet of this.genets) {
       carbon += genet.biomass + genet.reserveCarbon;
-      nutrients += genet.nutrientPool;
+      nitrogen += genet.nitrogenPool;
+      phosphorus += genet.phosphorusPool;
       water += genet.waterPool;
     }
-    return { water, carbon, nutrients, biomass };
+    return { water, carbon, nitrogen, phosphorus, biomass };
   }
 
   /** Start a fresh ledger from the current world state. */
@@ -480,7 +490,7 @@ export class TerrariumEngine {
   budgetMetrics(): Record<BudgetResource, ResourceBudgetMetrics> {
     const storage = this.budgetStorage();
     const out = {} as Record<BudgetResource, ResourceBudgetMetrics>;
-    for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as BudgetResource[]) {
+    for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as BudgetResource[]) {
       const initial = this.ledger.initial[resource];
       const input = this.ledger.inputs[resource];
       const output = this.ledger.outputs[resource];
@@ -538,14 +548,18 @@ export class TerrariumEngine {
     this.organic[ci] += organicAdded;
     const organicOverflow = returned <= 0 ? 0 : returned - organicAdded;
     const nutrientWanted = nutrientReturn * scale;
-    const nutrientAddedRaw = nutrientWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.nutrients[ci]), nutrientWanted);
-    this.nutrients[ci] += nutrientAddedRaw;
-    const nutrientOverflow = nutrientWanted <= 0 ? 0 : nutrientWanted - nutrientAddedRaw;
-    const nutrientAdded = nutrientWanted - nutrientOverflow;
+    // Fauna mineralisation releases N and P at tissue ratio (72:28).
+    const nWanted = nutrientWanted * NITROGEN_SHARE;
+    const pWanted = nutrientWanted * PHOSPHORUS_SHARE;
+    const nAdded = nWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.nitrogen[ci]), nWanted);
+    const pAdded = pWanted <= 0 ? 0 : Math.min(Math.max(0, 1 - this.phosphorus[ci]), pWanted);
+    this.nitrogen[ci] += nAdded;
+    this.phosphorus[ci] += pAdded;
     const respired = consumed - returned + organicOverflow;
     if (respired > 0) this.recordFluxKey('carbon.faunaRespiration', 'carbon', respired, 'out');
-    if (nutrientAdded > 0) this.recordFluxKey('nutrients.faunaMineralisation', 'nutrients', nutrientAdded, 'in');
-    return nutrientAdded;
+    if (nAdded > 0) this.recordFluxKey('nitrogen.faunaMineralisation', 'nitrogen', nAdded, 'in');
+    if (pAdded > 0) this.recordFluxKey('phosphorus.faunaMineralisation', 'phosphorus', pAdded, 'in');
+    return nAdded + pAdded;
   }
 
   /**
@@ -557,11 +571,16 @@ export class TerrariumEngine {
   faunaDeposit(ci: number, organicAmount: number, nutrientAmount: number): void {
     if (this.material[ci] === Material.Air || this.material[ci] === Material.Bedrock) return;
     const organicOverflow = this.addToField(this.organic, ci, organicAmount);
-    const nutrientOverflow = this.addToField(this.nutrients, ci, nutrientAmount);
+    const nAmount = nutrientAmount * NITROGEN_SHARE;
+    const pAmount = nutrientAmount * PHOSPHORUS_SHARE;
+    const nOverflow = this.addToField(this.nitrogen, ci, nAmount);
+    const pOverflow = this.addToField(this.phosphorus, ci, pAmount);
     this.recordFluxKey('carbon.faunaImport', 'carbon', organicAmount, 'in');
-    this.recordFluxKey('nutrients.faunaImport', 'nutrients', nutrientAmount, 'in');
+    this.recordFluxKey('nitrogen.faunaImport', 'nitrogen', nAmount, 'in');
+    this.recordFluxKey('phosphorus.faunaImport', 'phosphorus', pAmount, 'in');
     if (organicOverflow > 0) this.recordFluxKey('carbon.clampOverflow', 'carbon', organicOverflow, 'out');
-    if (nutrientOverflow > 0) this.recordFluxKey('nutrients.clampOverflow', 'nutrients', nutrientOverflow, 'out');
+    if (nOverflow > 0) this.recordFluxKey('nitrogen.clampOverflow', 'nitrogen', nOverflow, 'out');
+    if (pOverflow > 0) this.recordFluxKey('phosphorus.clampOverflow', 'phosphorus', pOverflow, 'out');
   }
 
   loadPreset(preset: PresetId, seed: string = this.seed): void {
@@ -747,8 +766,8 @@ export class TerrariumEngine {
     updateSplashesImpl(this, dt);
   }
 
-  private depositParticle(gx: number, mat: Material, organic: number, mineral: number, water = 0): boolean {
-    return depositParticleImpl(this, gx, mat, organic, mineral, water);
+  private depositParticle(gx: number, mat: Material, organic: number, mineralN: number, mineralP: number, water = 0): boolean {
+    return depositParticleImpl(this, gx, mat, organic, mineralN, mineralP, water);
   }
 
   private updateSpores(dt: number): void {

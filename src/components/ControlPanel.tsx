@@ -547,8 +547,8 @@ export function ControlPanel({
               <span className="font-mono tabular-nums text-[#cfa878]">{metrics.avgOrganic}%</span>
             </div>
             <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
-              <span className="text-[#8e978e]">Nutrients</span>
-              <span className="font-mono tabular-nums text-[#8ecf96]">{metrics.avgNutrients}%</span>
+              <span className="text-[#8e978e]">Nitrogen / P</span>
+              <span className="font-mono tabular-nums text-[#8ecf96]">{metrics.avgNitrogen}% / {metrics.avgPhosphorus}%</span>
             </div>
             <div className="flex items-baseline justify-between border-b border-[#1f2621] pb-1">
               <span className="text-[#8e978e]">Avg pH</span>
@@ -603,7 +603,8 @@ export function ControlPanel({
                 [
                   ['Water', metrics.budgets.water, 'text-[#9ed0e4]'],
                   ['Carbon', metrics.budgets.carbon, 'text-[#cfa878]'],
-                  ['Nutrients', metrics.budgets.nutrients, 'text-[#8ecf96]'],
+                  ['Nitrogen', metrics.budgets.nitrogen, 'text-[#8ecf96]'],
+                  ['Phosphorus', metrics.budgets.phosphorus, 'text-[#e0a8d8]'],
                   ['Biomass', metrics.budgets.biomass, 'text-[#95cf9f]'],
                 ] as const
               ).map(([label, budget, colour]) => (
@@ -630,9 +631,9 @@ export function ControlPanel({
               Storage · cumulative in/out · closure error. Plant deaths {metrics.plantDeaths} (
               {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.waterlogging}{' '}
               waterlogging · {metrics.plantDeathsByCause.starvation} starvation ·{' '}
-              {metrics.plantDeathsByCause.shade} shade ·{' '}
+              {metrics.plantDeathsByCause.shade} shade · {metrics.plantDeathsByCause.ph} pH ·{' '}
               {metrics.plantDeathsByCause.senescence} senescence). Ground light{' '}
-              {Math.round(metrics.avgGroundLight * 100)}% of incoming under the canopy.
+              {Math.round(metrics.avgGroundLight * 100)}% of incoming under the canopy. Liebig-limited: {metrics.nitrogenLimitedPlants} plants by N, {metrics.phosphorusLimitedPlants} by P.
             </p>
           </div>
 
@@ -665,7 +666,7 @@ export function ControlPanel({
                       {genet.linkedPlants} plants · {genet.dockedLinks} links
                     </span>
                     <span className="font-mono tabular-nums text-[#7c857c]">
-                      C {genet.carbonReceived.toFixed(1)}→ · N {genet.nutrientsDelivered.toFixed(1)}←
+                      C {genet.carbonReceived.toFixed(1)}→ · N {genet.nitrogenDelivered.toFixed(1)} P {genet.phosphorusDelivered.toFixed(1)}←
                       {genet.starvation > 0.25 ? ' · starving' : ''}
                     </span>
                   </div>
@@ -675,7 +676,7 @@ export function ControlPanel({
                 Genets start as spores and germinate where moisture/organic/hosts suit; plants pay
                 carbon (C→) for nutrients/water delivered (N←); seedlings get a nurse
                 discount and carbon subsidy. Reserve {metrics.fungalReserve.toFixed(2)} C · nutrient
-                pool {metrics.fungalNutrientPool.toFixed(2)} · water pool{' '}
+                N pool {metrics.fungalNitrogenPool.toFixed(2)} · P pool {metrics.fungalPhosphorusPool.toFixed(2)} · water pool{' '}
                 {metrics.fungalWaterPool.toFixed(2)}.
               </p>
             </div>

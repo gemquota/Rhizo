@@ -56,6 +56,25 @@ export function hyphaGrowthProgress(
 }
 
 /**
+ * Drawn-length fraction from model tip progress (tranche 7): the sim
+ * advances growProgress at a bounded tip speed; the renderer adds at
+ * most one fixed step of interpolation (alpha) so motion is
+ * continuous between steps without ever running ahead of sim state
+ * by more than a step. Eased slightly so tips decelerate into place.
+ */
+export function tipDrawProgress(
+  growProgress: number | undefined,
+  segLength: number | undefined,
+  tipSpeed: number,
+  alpha: number,
+): number {
+  const progress = growProgress === undefined || !Number.isFinite(growProgress) ? 1 : clamp01(growProgress);
+  if (progress >= 1) return 1;
+  const stepAdvance = (tipSpeed * FIXED_DT) / Math.max(0.5, segLength ?? 2.6);
+  return easeInOut(clamp01(progress + clamp01(alpha) * stepAdvance));
+}
+
+/**
  * Remaining fraction (1 → 0) of a fading hypha ghost. The renderer
  * draws the ghost shrinking toward its parent with alpha scaled by
  * this value; at 0 it is gone.

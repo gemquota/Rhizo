@@ -17,7 +17,9 @@ function fingerprint(engine: TerrariumEngine): string {
     mix(engine.material[i]);
     mix(engine.moisture[i]);
     mix(engine.organic[i]);
-    mix(engine.nutrients[i]);
+    mix(engine.nitrogen[i]);
+    mix(engine.phosphorus[i]);
+    mix(engine.phField[i]);
     mix(engine.myceliumField[i]);
   }
   for (let x = 0; x < engine.width; x += 7) mix(engine.surfaceWater[x]);
@@ -61,20 +63,19 @@ test('same seed + preset + fixed steps produces the same world', () => {
 });
 
 test('golden trajectory fingerprints match the calibrated model', () => {
-  // Deliberately updated for tranche 6 (real light field + canopy
-  // competition, mycelium from spores, plants grow half as fast;
-  // previously f8d59198 / 42024127 from tranche 4): intercepted-light
-  // photosynthesis/stress, ground-light effects, spore germination
-  // instead of pre-grown networks and the 0.5x growth scale
-  // intentionally change trajectories.
+  // Deliberately updated for tranche 7 (pH coupling, nitrogen/
+  // phosphorus split, real drainage, branching roots, finer hyphae,
+  // half-size worms/insects; previously e561f6d1 / ff55bbe6 from
+  // tranche 6): soil chemistry and structure intentionally change
+  // trajectories. Fingerprint now also mixes phosphorus and pH.
   // Any further change here means simulation outcomes moved, not just
   // speed: update only alongside an intentional behaviour change.
   const basin = new TerrariumEngine('basin', 'determinism-check');
   basin.advanceFixedSteps(600);
-  assert.equal(fingerprint(basin), 'e561f6d1');
+  assert.equal(fingerprint(basin), '59ee6da4');
   const oldgrowth = new TerrariumEngine('oldgrowth', 'determinism-check');
   oldgrowth.advanceFixedSteps(600);
-  assert.equal(fingerprint(oldgrowth), 'ff55bbe6');
+  assert.equal(fingerprint(oldgrowth), 'ae2189cd');
 });
 
 test('different seeds diverge', () => {
@@ -119,7 +120,7 @@ test('all presets load and step with finite, bounded fields', () => {
     const bounded01 = [
       engine.moisture,
       engine.organic,
-      engine.nutrients,
+      engine.nitrogen,
       engine.compaction,
       engine.oxygenField,
       engine.myceliumField,
@@ -226,7 +227,7 @@ test('resource budgets close over a run with named fluxes', () => {
   const engine = new TerrariumEngine('basin', 'budget-check');
   engine.advanceFixedSteps(1800);
   const metrics = engine.computeMetrics();
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     const budget = metrics.budgets[resource];
     assert.ok(budget.storage > 0, `${resource} storage should be positive`);
     assert.ok(
@@ -238,10 +239,10 @@ test('resource budgets close over a run with named fluxes', () => {
   assert.ok((metrics.budgetFluxes['water.rain'] ?? 0) > 0);
   assert.ok((metrics.budgetFluxes['water.transpiration'] ?? 0) > 0);
   assert.ok((metrics.budgetFluxes['water.rootUptake'] ?? 0) > 0);
-  assert.ok((metrics.budgetFluxes['nutrients.rootUptake'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['nitrogen.rootUptake'] ?? 0) > 0);
   assert.ok((metrics.budgetFluxes['carbon.photosynthesis'] ?? 0) > 0);
   assert.ok((metrics.budgetFluxes['carbon.decompositionRespired'] ?? 0) > 0);
-  assert.ok((metrics.budgetFluxes['nutrients.decomposition'] ?? 0) > 0);
+  assert.ok((metrics.budgetFluxes['nitrogen.decomposition'] ?? 0) > 0);
   assert.ok((metrics.budgetFluxes['carbon.sedimentInput'] ?? 0) > 0);
 });
 
@@ -254,7 +255,7 @@ test('root uptake depletes soil and decomposition consumes organic matter', () =
       engine.material[i] = Material.Loam;
       engine.organic[i] = 0.9;
       engine.moisture[i] = 0.85;
-      engine.nutrients[i] = 0.1;
+      engine.nitrogen[i] = 0.1;
       engine.myceliumField[i] = 0.6;
     }
   }
@@ -266,10 +267,10 @@ test('root uptake depletes soil and decomposition consumes organic matter', () =
   engine.params.humusDecay = 100;
   engine.resetLedger();
   const organicBefore = engine.budgetStorage().carbon;
-  const nutrientsBefore = engine.budgetStorage().nutrients;
+  const nutrientsBefore = engine.budgetStorage().nitrogen + engine.budgetStorage().phosphorus;
   engine.advanceFixedSteps(1200);
   assert.ok(engine.budgetStorage().carbon < organicBefore, 'decomposition must consume organic carbon');
-  assert.ok(engine.budgetStorage().nutrients > nutrientsBefore, 'decomposition must release nutrients');
+  assert.ok(engine.budgetStorage().nitrogen + engine.budgetStorage().phosphorus > nutrientsBefore, 'decomposition must release nutrients');
   assert.ok(engine.computeMetrics().budgets.carbon.closureRelative < 0.001);
 });
 
@@ -303,7 +304,7 @@ test('long runs keep invariants across presets', () => {
     const metrics = engine.computeMetrics();
     assert.ok(Number.isFinite(metrics.totalBiomass) && metrics.totalBiomass >= 0);
     assert.ok(metrics.plantCount <= 110, `${preset.id} plant cap respected`);
-    for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+    for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
       assert.ok(metrics.budgets[resource].storage >= 0, `${preset.id} ${resource} storage negative`);
       assert.ok(
         metrics.budgets[resource].closureRelative < 0.001,
@@ -320,11 +321,11 @@ test('long runs keep invariants across presets', () => {
   }
 });
 
-test('snapshot v2 persists the ledger and v1 snapshots migrate', () => {
+test('snapshot v3 persists the ledger and v1 snapshots migrate', () => {
   const original = new TerrariumEngine('terrace', 'ledger-snapshot');
   original.advanceFixedSteps(600);
   const snapshot = original.serializeSnapshot();
-  assert.equal(snapshot.version, 2);
+  assert.equal(snapshot.version, 3);
   assert.ok(snapshot.ledger);
 
   const restored = new TerrariumEngine('empty', 'unrelated');
@@ -350,7 +351,7 @@ test('snapshot v2 persists the ledger and v1 snapshots migrate', () => {
   assert.ok(migrated.plants.every((p) => Number.isFinite(p.biomass) && p.biomass > 0));
   assert.ok(migrated.plants.every((p) => Number.isFinite(p.lifespan) && p.stressExposure));
   const metrics = migrated.computeMetrics();
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     assert.ok(Math.abs(metrics.budgets[resource].closureError) < 0.01, 'fresh ledger starts closed');
   }
   migrated.advanceFixedSteps(300);
@@ -461,7 +462,7 @@ test('flat fertile flooding preset: flat thin rich soil, all trees, flood cycle'
   assert.ok((layers.get(Material.Clay) ?? 0) > (layers.get(Material.Loam) ?? 0));
   const loam = engine.idx(160, engine.surfaceY[160] + 1);
   const clay = engine.idx(160, engine.surfaceY[160] + 20);
-  assert.ok(engine.organic[loam] > 0.85 && engine.nutrients[loam] > 0.75, 'topsoil is fertile');
+  assert.ok(engine.organic[loam] > 0.85 && engine.nitrogen[loam] + engine.phosphorus[loam] > 0.75, 'topsoil is fertile');
   assert.ok(engine.organic[loam] > engine.organic[clay] * 4, 'fertility concentrated in thin layer');
   assert.ok(engine.moisture[loam] > 0.7, 'topsoil starts moist');
 
@@ -507,8 +508,8 @@ test('flat fertile flooding preset: flat thin rich soil, all trees, flood cycle'
   assert.ok((fluxes['water.floodIn'] ?? 0) > 0);
   assert.ok((fluxes['water.floodOut'] ?? 0) > 0);
   assert.ok((fluxes['carbon.floodSediment'] ?? 0) > 0);
-  assert.ok((fluxes['nutrients.floodSediment'] ?? 0) > 0);
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  assert.ok((fluxes['nitrogen.floodSediment'] ?? 0) > 0);
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     assert.ok(secondPeak.budgets[resource].closureRelative < 0.001, `${resource} closure`);
   }
   assert.equal(secondPeak.plantDeaths, 0, 'flooding does not mass-kill the forest');
@@ -540,7 +541,7 @@ test('floodplain forest persists over a long run', () => {
   assert.ok(metrics.avgPlantHealth > 0.8);
   assert.equal(metrics.plantDeathsByCause.drought, 0);
   assert.ok(metrics.wormCount > 40, 'worms persist');
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     assert.ok(metrics.budgets[resource].closureRelative < 0.001, `${resource} closure`);
   }
 });

@@ -38,7 +38,7 @@ export function spawnWormSpecies(engine: TerrariumEngine, gx: number, gy: number
     segSpacing,
     thickness,
     angle: engine.rng.fauna.next() * Math.PI * 2,
-    speed: (species === 'nightcrawler' ? 3.2 : species === 'red_wiggler' ? 3.9 : 2.6) * 0.9,
+    speed: (species === 'nightcrawler' ? 3.2 : species === 'red_wiggler' ? 3.9 : 2.6) * 0.68, // tranche 7 half-size
     energy: 0.82,
     age: stage === 'Juvenile' ? 0 : stage === 'Adult' ? 18 : 38,
     reproTimer: 4 + engine.rng.fauna.next() * 10,
@@ -67,7 +67,7 @@ export function spawnFlatworm(engine: TerrariumEngine, gx: number, gy: number): 
 }
 
 export function spawnSpringtail(engine: TerrariumEngine, gx: number): void {
-  if (engine.springtails.length >= 42) return;
+  if (engine.springtails.length >= 72) return; // half-size, more numerous
   const x = clamp(gx, 3, engine.width - 4);
   engine.springtails.push({
     id: engine.nextFaunaId++,

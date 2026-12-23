@@ -43,13 +43,13 @@ export const SCALE = {
   /** Robin and frog. */
   birdFrog: 0.65,
   /** Cockroach, woodlouse, termite, millipede, centipede, beetle, spider. */
-  arthropod: 0.6,
+  arthropod: 0.3, // tranche 7: insects/arthropods halved (was 0.6)
   /** Slugs, snails, flatworms. */
   mollusk: 0.65,
   /** Earthworm segment spacing and thickness. */
-  worm: 0.46,
+  worm: 0.23, // tranche 7: worms halved (was 0.46)
   /** Springtails, pond critters, pollinators. */
-  microfauna: 0.7,
+  microfauna: 0.35, // tranche 7: springtails/pollinators/pond critters halved (was 0.7)
   /** Rain streaks. */
   rain: 0.8,
   /** Splash, sediment, litter, petal and spore particles. */

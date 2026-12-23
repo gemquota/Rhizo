@@ -8,7 +8,8 @@
  * original method bodies with `this.` rewritten to `engine.`.
  */
 import type { TerrariumEngine } from './engine';
-import { clamp, lerp, MAX_PLANTS, MAX_SPLASH, MUSHROOM_CARBON, TREE_SPECIES, TREE_SPECIES_SET, CLONAL_SPECIES_SET, SPECIES_TRAITS, computeGrowthStage } from './constants';
+import { clamp, lerp, MAX_PLANTS, MAX_SPLASH, MUSHROOM_CARBON, TREE_SPECIES, TREE_SPECIES_SET, CLONAL_SPECIES_SET, SPECIES_TRAITS, computeGrowthStage, ROOT_TIP_SPEED } from './constants';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE, SPECIES_NITROGEN_SHARE, phResponse, phStress, nitrogenAvailability, phosphorusAvailability, limitingNutrient } from './chemistry';
 import { Material, PlantSpecies, Season, PlantNode, RootNode, Plant, DeathCause } from './types';
 import { SCALE, plantScaleFor } from './scale';
 import { lightResponse, lightStress, updateLightField } from './light';
@@ -103,17 +104,22 @@ export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpe
     health: 0.92,
     energy: 0.55,
     waterBuffer: 0.65,
-    nutrientBuffer: 0.6,
+    nitrogenBuffer: 0.6 * NITROGEN_SHARE,
+    phosphorusBuffer: 0.6 * PHOSPHORUS_SHARE,
     biomass: 0,
-    nutrientStore: 0,
+    nitrogenStore: 0,
+    phosphorusStore: 0,
     lifespan: SPECIES_TRAITS[species].lifespan * (0.85 + engine.rng.plants.next() * 0.3),
     stress: 0,
     stressWater: 0,
     stressWaterlogging: 0,
     stressNutrient: 0,
+    stressPh: 0,
+    rootPh: 6.4,
+    limitingNutrient: 'balanced',
     stressLight: 0,
     stressAge: 0,
-    stressExposure: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 },
+    stressExposure: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 },
     interceptedLight: 0,
     canopyHeight: 0,
     mycorrhizalLinks: 0,
@@ -121,7 +127,8 @@ export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpe
     fungalSupport: 0,
     fungalCarbonPaid: 0,
     fungalCarbonReceived: 0,
-    fungalNutrientsReceived: 0,
+    fungalNitrogenReceived: 0,
+    fungalPhosphorusReceived: 0,
     fungalWaterReceived: 0,
     maturity: 0,
     maxNodes,
@@ -195,8 +202,33 @@ export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpe
     isTip: true,
     age: 0,
     mycorrhizal: false,
+    order: 0,
+    segLength: 1,
+    growProgress: 1,
+    bornAt: engine.simTime,
   });
 
+  // Seedlings start with a small fan of primaries, not one tap root.
+  for (const dir of [-1, 1]) {
+    const angle = Math.PI / 2 + dir * (0.62 + engine.rng.plants.next() * 0.25);
+    const len = 1.15 * SCALE.root;
+    plant.roots.push({
+      id: plant.nextRootId++,
+      x: plant.baseX + Math.cos(angle) * len,
+      y: plant.baseY + 0.7 + Math.sin(angle) * len,
+      parentId: null,
+      depth: 0,
+      angle,
+      thickness: (isTree ? 1.25 : 0.62) * SCALE.root,
+      isTip: true,
+      age: 0,
+      mycorrhizal: false,
+      order: 0,
+      segLength: len,
+      growProgress: 0,
+      bornAt: engine.simTime,
+    });
+  }
   engine.plants.push(plant);
 
   if (initialGrowth > 0) {
@@ -227,13 +259,15 @@ export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpe
   const biomassFrac = 0.03 + 0.97 * Math.pow(Math.max(plant.maturity, initialGrowth * 0.72), 1.15);
   const individual = scale / plantScaleFor(species);
   plant.biomass = SPECIES_TRAITS[species].biomass * individual * individual * biomassFrac;
-  plant.nutrientStore = plant.biomass * 0.035;
+  plant.nitrogenStore = plant.biomass * 0.035 * NITROGEN_SHARE;
+  plant.phosphorusStore = plant.biomass * 0.035 * PHOSPHORUS_SHARE;
   if (engine.ledgerActive && source === 'external') {
     // Runtime planting/germination imports the plant's initial stocks.
     // Clonal pups are re-accounted as a parent transfer by the caller.
     engine.recordFlux('carbon', 'plantingInput', plant.biomass, 'in');
     engine.recordFlux('biomass', 'plantingInput', plant.biomass, 'in');
-    engine.recordFlux('nutrients', 'plantingInput', plant.nutrientBuffer + plant.nutrientStore, 'in');
+    engine.recordFlux('nitrogen', 'plantingInput', plant.nitrogenBuffer + plant.nitrogenStore, 'in');
+    engine.recordFlux('phosphorus', 'plantingInput', plant.phosphorusBuffer + plant.phosphorusStore, 'in');
     engine.recordFlux('water', 'plantingInput', plant.waterBuffer, 'in');
   }
   return plant;
@@ -299,6 +333,11 @@ export function tryNaturalColonization(engine: TerrariumEngine): void {
 
 export function tryGerminate(engine: TerrariumEngine, x: number, species: PlantSpecies): void {
   if (engine.plants.length >= MAX_PLANTS) return;
+  // pH gate: seeds of a species far from its pH optimum rarely
+  // establish — one path by which targetPh sorts composition.
+  const gx0 = clamp(Math.floor(x), 0, engine.width - 1);
+  const cellPh = engine.phField[engine.idx(gx0, clamp(engine.surfaceY[gx0] + 2, 0, engine.height - 1))];
+  if (engine.rng.plants.next() > 0.25 + 0.75 * phResponse(species, cellPh)) return;
   const minSpace = TREE_SPECIES_SET.has(species) ? 30 : species === 'shrub' || species === 'bush' ? 14 : 7;
   for (const p of engine.plants) {
     if (p.species === species && Math.abs(p.baseX - x) < minSpace) return;
@@ -347,18 +386,21 @@ export function updatePlants(engine: TerrariumEngine, dt: number): void {
 export function killPlant(engine: TerrariumEngine, p: Plant): void {
   const exposure = p.stressExposure;
   const shadeExposure = exposure.shade ?? 0;
+  const phExposure = exposure.ph ?? 0;
   const cause: DeathCause =
     p.age > p.lifespan * 0.92 &&
     exposure.senescence >=
-      Math.max(exposure.drought, exposure.waterlogging, exposure.starvation, shadeExposure) * 0.6
+      Math.max(exposure.drought, exposure.waterlogging, exposure.starvation, shadeExposure, phExposure) * 0.6
       ? 'senescence'
-      : exposure.waterlogging >= Math.max(exposure.drought, exposure.starvation, shadeExposure)
+      : exposure.waterlogging >= Math.max(exposure.drought, exposure.starvation, shadeExposure, phExposure)
         ? 'waterlogging'
-        : exposure.drought >= Math.max(exposure.starvation, shadeExposure)
+        : exposure.drought >= Math.max(exposure.starvation, shadeExposure, phExposure)
           ? 'drought'
-          : shadeExposure > exposure.starvation
-            ? 'shade'
-            : 'starvation';
+          : phExposure >= Math.max(exposure.starvation, shadeExposure)
+            ? 'ph'
+            : shadeExposure > exposure.starvation
+              ? 'shade'
+              : 'starvation';
   engine.ledger.plantDeathsByCause[cause]++;
 
   const distribute = (
@@ -404,14 +446,14 @@ export function killPlant(engine: TerrariumEngine, p: Plant): void {
   engine.recordFlux('carbon', 'deathReturn', carbonReturned, 'internal');
   if (carbonOverflow > 0) engine.recordFlux('carbon', 'clampOverflow', carbonOverflow, 'out');
 
-  const nutrientTotal = p.nutrientBuffer + p.nutrientStore;
-  const nutrientOverflow = distribute(
-    engine.nutrients,
-    rootCells.length ? rootCells : surfaceCells,
-    nutrientTotal,
-  );
-  engine.recordFlux('nutrients', 'deathReturn', nutrientTotal - nutrientOverflow, 'internal');
-  if (nutrientOverflow > 0) engine.recordFlux('nutrients', 'clampOverflow', nutrientOverflow, 'out');
+  const nitrogenTotal = p.nitrogenBuffer + p.nitrogenStore;
+  const phosphorusTotal = p.phosphorusBuffer + p.phosphorusStore;
+  const nitrogenOverflow = distribute(engine.nitrogen, rootCells.length ? rootCells : surfaceCells, nitrogenTotal);
+  const phosphorusOverflow = distribute(engine.phosphorus, rootCells.length ? rootCells : surfaceCells, phosphorusTotal);
+  engine.recordFlux('nitrogen', 'deathReturn', nitrogenTotal - nitrogenOverflow, 'internal');
+  engine.recordFlux('phosphorus', 'deathReturn', phosphorusTotal - phosphorusOverflow, 'internal');
+  if (nitrogenOverflow > 0) engine.recordFlux('nitrogen', 'clampOverflow', nitrogenOverflow, 'out');
+  if (phosphorusOverflow > 0) engine.recordFlux('phosphorus', 'clampOverflow', phosphorusOverflow, 'out');
 
   const waterOverflow = distribute(engine.moisture, surfaceCells.length ? surfaceCells : rootCells, p.waterBuffer);
   engine.recordFlux('water', 'deathReturn', p.waterBuffer - waterOverflow, 'internal');
@@ -448,8 +490,10 @@ export function killPlant(engine: TerrariumEngine, p: Plant): void {
   }
   p.biomass = 0;
   p.waterBuffer = 0;
-  p.nutrientBuffer = 0;
-  p.nutrientStore = 0;
+  p.nitrogenBuffer = 0;
+  p.phosphorusBuffer = 0;
+  p.nitrogenStore = 0;
+  p.phosphorusStore = 0;
 }
 
 export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fastInit: boolean, light = 0): void {
@@ -477,7 +521,8 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
   const W = engine.width;
   const H = engine.height;
   const moisture = engine.moisture;
-  const nutrients = engine.nutrients;
+  const nitrogen = engine.nitrogen;
+  const phosphorus = engine.phosphorus;
   const myceliumField = engine.myceliumField;
   void myceliumField;
   // Mycorrhizal conductance is earned: it scales with mycelium activity
@@ -488,7 +533,7 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
   const mycoSupport = mycoAct * (0.25 + 0.75 * clamp(p.fungalSupport || 0, 0, 1));
   const mycoWilting = 0.12 - 0.03 * mycoSupport;
   const mycoWaterCoeff = 0.0024 + 0.0011 * mycoSupport;
-  const mycoNutrientCoeff = 0.00125 + 0.00065 * mycoSupport;
+  const mycoNutrientCoeff = 0.00062 + 0.0012 * mycoSupport; // tranche 7: root conductance scarce enough for N/P limitation to bind
   if (p.roots.length > engine.rootCellScratch.length) {
     engine.rootCellScratch = new Int32Array(p.roots.length * 2);
   }
@@ -496,9 +541,12 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
   let mycoCount = 0;
   let rootMoisture = 0;
   let rootOxygen = 0;
-  let rootNutrients = 0;
+  let rootNitrogen = 0;
+  let rootPhosphorus = 0;
+  let rootPhSum = 0;
   let waterCapacity = 0;
-  let nutrientCapacity = 0;
+  let nitrogenCapacity = 0;
+  let phosphorusCapacity = 0;
   for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
     const r = p.roots[ri2];
     const rx = Math.floor(r.x);
@@ -507,8 +555,16 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     rootCells[ri2] = ri;
     rootMoisture += moisture[ri];
     rootOxygen += engine.oxygenField[ri];
-    rootNutrients += nutrients[ri];
+    rootNitrogen += nitrogen[ri];
+    rootPhosphorus += phosphorus[ri];
+    rootPhSum += engine.phField[ri];
     if (r.mycorrhizal) mycoCount++;
+    // Tip extension advances in the model at a bounded speed; a root
+    // section grows continuously from its parent instead of appearing
+    // whole. Uptake from a still-extending tip scales with progress.
+    if (!fastInit && (r.growProgress ?? 1) < 1) {
+      r.growProgress = Math.min(1, (r.growProgress ?? 1) + (ROOT_TIP_SPEED * dt * engine.plantGrowthScale * 2) / Math.max(0.5, r.segLength ?? 2.5));
+    }
     if (!fastInit) {
       // Root conductance acts on water above the wilting point
       // (~0.12 moisture is held too tightly for roots to extract), and
@@ -518,15 +574,26 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
       waterCapacity +=
         Math.max(0, moisture[ri] - (r.mycorrhizal ? mycoWilting : 0.12)) *
         (r.mycorrhizal ? mycoWaterCoeff : 0.0024) * dt * 10;
-      nutrientCapacity +=
-        nutrients[ri] * (r.mycorrhizal ? mycoNutrientCoeff : 0.00125) * dt * 10;
+      // Uptake capacity per nutrient, scaled by pH availability at
+      // this root cell (P fixes strongly away from pH 6.5) and by
+      // fine-root order (rootlets absorb more per segment).
+      const cellPh = engine.phField[ri];
+      const orderWeight = (r.order ?? 0) === 0 ? 0.65 : (r.order ?? 0) === 1 ? 1.0 : 1.3;
+      const tipWeight = 0.35 + 0.65 * (r.growProgress ?? 1);
+      const coeff = (r.mycorrhizal ? mycoNutrientCoeff : 0.00045) * dt * 10 * orderWeight * tipWeight;
+      nitrogenCapacity += nitrogen[ri] * coeff * nitrogenAvailability(cellPh);
+      phosphorusCapacity += phosphorus[ri] * coeff * phosphorusAvailability(cellPh);
     }
   }
   p.mycorrhizalLinks = mycoCount;
   const rootCount = Math.max(1, p.roots.length);
   rootMoisture /= rootCount;
   rootOxygen /= rootCount;
-  rootNutrients /= rootCount;
+  rootNitrogen /= rootCount;
+  rootPhosphorus /= rootCount;
+  const rootPh = rootPhSum / rootCount;
+  p.rootPh = rootPh;
+  const speciesPhResponse = phResponse(p.species, rootPh);
   if (isAquatic || p.species === 'reed') {
     rootMoisture = Math.max(rootMoisture, clamp(engine.surfaceWater[gx] / 3, 0, 1));
   }
@@ -566,8 +633,20 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     );
     p.nutrientTarget = nutrientTarget;
     const incorporationRate = p.biomass * 0.0002 + leafArea * 0.001;
-    const nutrientDemand =
-      incorporationRate * dt + Math.max(0, nutrientTarget - p.nutrientBuffer) * 0.08 * dt;
+    // Per-nutrient demand at tissue ratio; pH response scales uptake
+    // efficiency (roots in hostile pH absorb poorly even when soil
+    // pools are rich).
+    const nShare = SPECIES_NITROGEN_SHARE[p.species];
+    const pShare = 1 - nShare;
+    const nitrogenTarget = nutrientTarget * nShare;
+    const phosphorusTarget = nutrientTarget * pShare;
+    const uptakeEfficiency = 0.5 + 0.5 * speciesPhResponse;
+    const nitrogenDemand =
+      (incorporationRate * nShare * dt +
+        Math.max(0, nitrogenTarget - p.nitrogenBuffer) * 0.08 * dt) * uptakeEfficiency;
+    const phosphorusDemand =
+      (incorporationRate * pShare * dt +
+        Math.max(0, phosphorusTarget - p.phosphorusBuffer) * 0.08 * dt) * uptakeEfficiency;
 
     // Extract from root cells in proportion to each root's capacity
     // (computed in the root pass above). Mycorrhizal roots extract
@@ -576,7 +655,8 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     // live cell values, exactly as before, so roots sharing a cell see
     // each other's extraction.
     let waterUptake = 0;
-    let nutrientUptake = 0;
+    let nitrogenUptake = 0;
+    let phosphorusUptake = 0;
     if (waterCapacity > 0 && waterDemand > 0) {
       const total = Math.min(waterDemand, waterCapacity);
       for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
@@ -598,28 +678,53 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
       engine.surfaceWater[gx] -= take;
       waterUptake += take;
     }
-    if (nutrientCapacity > 0 && nutrientDemand > 0) {
-      const total = Math.min(nutrientDemand, nutrientCapacity);
+    const uptakeFromRoots = (
+      field: Float32Array,
+      capacity: number,
+      demand: number,
+      availability: (ph: number) => number,
+    ): number => {
+      if (capacity <= 0 || demand <= 0) return 0;
+      const total = Math.min(demand, capacity);
+      let uptake = 0;
       for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
         const r = p.roots[ri2];
         const ci = rootCells[ri2];
-        const nutrientCap =
-          nutrients[ci] * (r.mycorrhizal ? mycoNutrientCoeff : 0.00125) * dt * 10;
-        const take = Math.min(nutrients[ci] * 0.5, (total * nutrientCap) / nutrientCapacity);
-        nutrients[ci] -= take;
-        nutrientUptake += take;
+        const orderWeight = (r.order ?? 0) === 0 ? 0.65 : (r.order ?? 0) === 1 ? 1.0 : 1.3;
+        const tipWeight = 0.35 + 0.65 * (r.growProgress ?? 1);
+        const cap =
+          field[ci] * (r.mycorrhizal ? mycoNutrientCoeff : 0.00045) * dt * 10 *
+          orderWeight * tipWeight * availability(engine.phField[ci]);
+        const take = Math.min(field[ci] * 0.5, (total * cap) / capacity);
+        field[ci] -= take;
+        uptake += take;
       }
-    }
+      return uptake;
+    };
+    nitrogenUptake = uptakeFromRoots(nitrogen, nitrogenCapacity, nitrogenDemand, nitrogenAvailability);
+    phosphorusUptake = uptakeFromRoots(phosphorus, phosphorusCapacity, phosphorusDemand, phosphorusAvailability);
     if (waterUptake > 0) engine.recordFluxKey('water.rootUptake', 'water', waterUptake, 'internal');
-    if (nutrientUptake > 0) engine.recordFluxKey('nutrients.rootUptake', 'nutrients', nutrientUptake, 'internal');
+    if (nitrogenUptake > 0) engine.recordFluxKey('nitrogen.rootUptake', 'nitrogen', nitrogenUptake, 'internal');
+    if (phosphorusUptake > 0) engine.recordFluxKey('phosphorus.rootUptake', 'phosphorus', phosphorusUptake, 'internal');
 
     const transpired = Math.min(p.waterBuffer + waterUptake, transpRate * dt);
     p.waterBuffer = clamp(p.waterBuffer + waterUptake - transpired, 0, 1.6);
     if (transpired > 0) engine.recordFluxKey('water.transpiration', 'water', transpired, 'out');
-    const incorporated = Math.min(p.nutrientBuffer + nutrientUptake, incorporationRate * dt);
-    p.nutrientBuffer = clamp(p.nutrientBuffer + nutrientUptake - incorporated, 0, 1.6);
-    p.nutrientStore += incorporated;
-    if (incorporated > 0) engine.recordFluxKey('nutrients.incorporation', 'nutrients', incorporated, 'internal');
+    // Incorporation into tissue at fixed N:P stoichiometry, limited
+    // by whichever buffer is scarcer (Liebig at the tissue level too).
+    const incorporatedTotal = Math.min(
+      incorporationRate * dt,
+      (p.nitrogenBuffer + nitrogenUptake) / nShare,
+      (p.phosphorusBuffer + phosphorusUptake) / pShare,
+    );
+    const incorporatedN = incorporatedTotal * nShare;
+    const incorporatedP = incorporatedTotal * pShare;
+    p.nitrogenBuffer = clamp(p.nitrogenBuffer + nitrogenUptake - incorporatedN, 0, 1.6);
+    p.phosphorusBuffer = clamp(p.phosphorusBuffer + phosphorusUptake - incorporatedP, 0, 1.6);
+    p.nitrogenStore += incorporatedN;
+    p.phosphorusStore += incorporatedP;
+    if (incorporatedN > 0) engine.recordFluxKey('nitrogen.incorporation', 'nitrogen', incorporatedN, 'internal');
+    if (incorporatedP > 0) engine.recordFluxKey('phosphorus.incorporation', 'phosphorus', incorporatedP, 'internal');
 
     // ---- Plant water status: drought and waterlogging ----
     // Drought is driven primarily by root-zone moisture relative to the
@@ -654,12 +759,16 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     const lightAvailable = clamp(light, 0, 1.15);
     const photoResponse = lightResponse(lightAvailable, traits.shadeTolerance);
     const waterFactor = (0.25 + 0.75 * clamp(bufferRatio, 0, 1)) * (1 - 0.8 * waterStress);
-    const nutrientFactor = clamp(p.nutrientBuffer / nutrientTarget, 0, 1);
+    // Liebig: growth limited by the scarcer nutrient relative to target.
+    const nitrogenFill = p.nitrogenBuffer / Math.max(0.05, nitrogenTarget);
+    const phosphorusFill = p.phosphorusBuffer / Math.max(0.02, phosphorusTarget);
+    p.limitingNutrient = limitingNutrient(nitrogenFill, phosphorusFill);
+    const nutrientFactor = clamp(Math.min(nitrogenFill, phosphorusFill), 0, 1);
     const individual = p.scale / plantScaleFor(p.species);
     const biomassCap = traits.biomass * individual * individual * 1.5;
     const grossRate =
       leafArea * 0.0115 * (0.06 + photoResponse) * (0.25 + waterFactor * 0.75) *
-      (0.35 + nutrientFactor * 0.65) * growthSlider * (0.5 + seasonWarmth * 0.6) *
+      (0.5 + nutrientFactor * 0.5) * (0.68 + 0.32 * speciesPhResponse) * growthSlider * (0.5 + seasonWarmth * 0.6) *
       clamp(1 - p.biomass / Math.max(0.1, biomassCap), 0.04, 1) * (0.35 + p.health * 0.65);
     const respirationRate = p.biomass * 0.00022 * tempFactor;
     const gross = grossRate * dt;
@@ -678,16 +787,20 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     p.energy = clamp(0.2 + p.health * 0.55 + waterFactor * 0.25, 0, 1.2);
 
     // ---- Stress, health and senescence ----
-    const nutrientAvail = clamp(0.6 * (p.nutrientBuffer / nutrientTarget) + 0.4 * (rootNutrients / 0.4), 0, 1.2);
+    const nitrogenAvail = clamp(0.6 * nitrogenFill + 0.4 * (rootNitrogen / 0.29), 0, 1.2);
+    const phosphorusAvail = clamp(0.6 * phosphorusFill + 0.4 * (rootPhosphorus / 0.11), 0, 1.2);
+    const nutrientAvail = Math.min(nitrogenAvail, phosphorusAvail);
     p.stressWater = droughtStress;
     p.stressWaterlogging = waterloggingStress;
     p.stressNutrient = clamp((0.42 - nutrientAvail) / 0.42, 0, 1);
+    p.stressPh = phStress(p.species, rootPh);
     p.stressLight = lightStress(lightAvailable, traits.lightNeed, traits.shadeTolerance);
     const ageFrac = p.age / Math.max(1, p.lifespan);
     p.stressAge = clamp((ageFrac - 0.72) / 0.38, 0, 1);
     p.stress = clamp(
       0.42 * waterStress + 0.3 * p.stressNutrient + 0.2 * p.stressLight + 0.4 * p.stressAge +
-        0.3 * Math.max(waterStress, p.stressNutrient, p.stressAge, p.stressLight * 0.85),
+        0.26 * p.stressPh +
+        0.3 * Math.max(waterStress, p.stressNutrient, p.stressAge, p.stressLight * 0.85, p.stressPh * 0.9),
       0,
       1,
     );
@@ -696,6 +809,7 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     p.stressExposure.starvation += p.stressNutrient * dt;
     p.stressExposure.senescence += p.stressAge * dt;
     p.stressExposure.shade = (p.stressExposure.shade ?? 0) + p.stressLight * dt;
+    p.stressExposure.ph = (p.stressExposure.ph ?? 0) + p.stressPh * dt;
     if (p.stress > 0.34) {
       p.health -= (p.stress - 0.34) * 0.016 * dt * (p.maturity < 0.15 ? 1.5 : 1);
     } else if (p.stress < 0.2) {
@@ -704,8 +818,9 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     p.health = clamp(p.health, 0, 1);
 
     growthFactor = clamp(
-      (0.3 + p.waterBuffer * 0.55) * (0.3 + p.nutrientBuffer * 0.55) * sun * growthSlider *
-        (1 + 0.42 * clamp(p.fungalSupport || 0, 0, 1) * mycoAct) *
+      (0.3 + p.waterBuffer * 0.55) * (0.3 + Math.min(p.nitrogenBuffer / NITROGEN_SHARE, p.phosphorusBuffer / PHOSPHORUS_SHARE) * 0.55) *
+        (0.68 + 0.32 * speciesPhResponse) * sun * growthSlider *
+        (1 + 0.65 * clamp(p.fungalSupport || 0, 0, 1) * mycoAct) *
         (0.2 + p.health * 0.8) * (0.3 + 0.7 * photoResponse) *
         (1 - 0.7 * waterStress),
       0.04,
@@ -756,6 +871,16 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     }
   }
 
+  if (!fastInit) {
+    // Structural (order-0/1) roots thicken slowly with age; fine
+    // laterals stay fine — the taper gradient of a real root system.
+    for (const r of p.roots) {
+      r.age += dt;
+      if ((r.order ?? 0) <= 1 && r.depth <= 6) {
+        r.thickness = Math.min((isTree ? 3.4 : 1.4) * SCALE.root, r.thickness + dt * 0.0035 * growthFactor);
+      }
+    }
+  }
   p.maturity = clamp(p.nodes.length / p.maxNodes, 0, 1);
   p.stage = computeGrowthStage(p.species, p.maturity, p.age);
   if (!fastInit && p.age > p.lifespan * 0.82 && p.maturity > 0.45) p.stage = 'Senescent';
@@ -767,9 +892,48 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
     spawnShootSegment(engine, p);
   }
 
-  const maxRoots = isTree ? 78 : 18;
-  if (p.roots.length < maxRoots && engine.rng.plants.next() < (fastInit ? 0.5 : 0.11 * growthFactor * (isTree ? 0.72 : 1) * dt * 4)) {
-    spawnRootSegment(engine, p);
+  const maxRoots = isTree ? 230 : 68;
+  if (p.roots.length < maxRoots && engine.rng.plants.next() < (fastInit ? 0.5 : 0.13 * growthFactor * (isTree ? 0.72 : 1) * dt * 4)) {
+    spawnRootSegment(engine, p, fastInit);
+  }
+  // Multiple primary roots fan out from the crown as the plant
+  // matures (tranche 7: a mature tree must read as a root plate/fan,
+  // not a single tap root). Count scales with maturity and
+  // architecture; spread is comparable to canopy width for trees.
+  if (!fastInit && p.maturity > 0.1 && p.roots.length < maxRoots) {
+    const arch = traits.rootArchitecture;
+    const targetPrimaries = Math.round(
+      (isTree ? (arch === 'shallow' ? 8 : arch === 'fibrous' ? 9 : arch === 'heart' ? 7 : 6)
+              : arch === 'fibrous' ? 6 : 4) * clamp(p.maturity * 1.6, 0.25, 1),
+    );
+    let primaries = 0;
+    for (const r of p.roots) if (r.parentId === null) primaries++;
+    if (primaries < targetPrimaries && engine.rng.plants.next() < dt * 0.055 * growthFactor) {
+      const spread = arch === 'shallow' ? 2.5 : arch === 'fibrous' ? 2.1 : arch === 'heart' ? 1.9 : 1.55;
+      const frac = targetPrimaries <= 1 ? 0.5 : primaries / (targetPrimaries - 1);
+      const angle = Math.PI / 2 + (frac - 0.5) * spread + (engine.rng.plants.next() - 0.5) * 0.22;
+      const len = (isTree ? 2.4 : 1.5) * SCALE.root;
+      const nx = clamp(p.baseX + Math.cos(angle) * len, 2, engine.width - 3);
+      const ny = clamp(p.baseY + 0.6 + Math.sin(angle) * len, engine.surfaceY[Math.floor(nx)] + 0.9, engine.height - 5);
+      if (engine.material[engine.idx(Math.floor(nx), Math.floor(ny))] !== Material.Bedrock) {
+        p.roots.push({
+          id: p.nextRootId++,
+          x: nx,
+          y: ny,
+          parentId: null,
+          depth: 0,
+          angle,
+          thickness: (isTree ? 1.65 : 0.8) * SCALE.root,
+          isTip: true,
+          age: 0,
+          mycorrhizal: engine.myceliumField[engine.idx(Math.floor(nx), Math.floor(ny))] > 0.22,
+          order: 0,
+          segLength: len,
+          growProgress: 0,
+          bornAt: engine.simTime,
+        });
+      }
+    }
   }
 
   // Clonal / nodal propagation via horizontal runners, rhizomes, and suckers!
@@ -812,14 +976,16 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
             engine.recordFlux('carbon', 'plantingInput', pup.biomass - biomassFromParent, 'in');
             engine.recordFlux('biomass', 'plantingInput', pup.biomass - biomassFromParent, 'in');
           }
-          const nutrientNeed = pup.nutrientBuffer + pup.nutrientStore;
-          const nutrientFromParent = Math.min(nutrientNeed, p.nutrientStore * 0.3 + p.nutrientBuffer * 0.3);
-          const fromStore = Math.min(p.nutrientStore, nutrientFromParent);
-          p.nutrientStore -= fromStore;
-          p.nutrientBuffer -= nutrientFromParent - fromStore;
-          engine.recordFlux('nutrients', 'clonalTransfer', nutrientFromParent, 'internal');
-          if (nutrientNeed > nutrientFromParent) {
-            engine.recordFlux('nutrients', 'plantingInput', nutrientNeed - nutrientFromParent, 'in');
+          for (const key of ['nitrogen', 'phosphorus'] as const) {
+            const bufferKey = key === 'nitrogen' ? 'nitrogenBuffer' : 'phosphorusBuffer';
+            const storeKey = key === 'nitrogen' ? 'nitrogenStore' : 'phosphorusStore';
+            const need = pup[bufferKey] + pup[storeKey];
+            const fromParent = Math.min(need, p[storeKey] * 0.3 + p[bufferKey] * 0.3);
+            const fromStore = Math.min(p[storeKey], fromParent);
+            p[storeKey] -= fromStore;
+            p[bufferKey] -= fromParent - fromStore;
+            engine.recordFlux(key, 'clonalTransfer', fromParent, 'internal');
+            if (need > fromParent) engine.recordFlux(key, 'plantingInput', need - fromParent, 'in');
           }
           const waterFromParent = Math.min(pup.waterBuffer, p.waterBuffer * 0.3);
           p.waterBuffer -= waterFromParent;
@@ -845,15 +1011,19 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
       const reserve = traits.biomass * 0.06;
       if (leafNode && engine.splashes.length < MAX_SPLASH && p.biomass - litterCarbon > reserve) {
         const litterNutrientsWanted = litterCarbon * 0.035;
-        const fromStore = Math.min(p.nutrientStore, litterNutrientsWanted);
-        const fromBuffer = Math.min(p.nutrientBuffer, litterNutrientsWanted - fromStore);
-        const litterNutrients = fromStore + fromBuffer;
+        const litterN = Math.min(p.nitrogenStore + p.nitrogenBuffer, litterNutrientsWanted * NITROGEN_SHARE);
+        const litterP = Math.min(p.phosphorusStore + p.phosphorusBuffer, litterNutrientsWanted * PHOSPHORUS_SHARE);
+        const deduct = (store: number, buffer: number, amount: number): [number, number] => {
+          const fromStore = Math.min(store, amount);
+          return [store - fromStore, buffer - Math.min(buffer, amount - fromStore)];
+        };
+        [p.nitrogenStore, p.nitrogenBuffer] = deduct(p.nitrogenStore, p.nitrogenBuffer, litterN);
+        [p.phosphorusStore, p.phosphorusBuffer] = deduct(p.phosphorusStore, p.phosphorusBuffer, litterP);
         p.biomass -= litterCarbon;
-        p.nutrientStore -= fromStore;
-        p.nutrientBuffer -= fromBuffer;
         engine.recordFlux('biomass', 'litterfall', litterCarbon, 'out');
         engine.recordFlux('carbon', 'litterfall', litterCarbon, 'internal');
-        engine.recordFlux('nutrients', 'litterfall', litterNutrients, 'internal');
+        engine.recordFlux('nitrogen', 'litterfall', litterN, 'internal');
+        engine.recordFlux('phosphorus', 'litterfall', litterP, 'internal');
         engine.splashes.push({
           x: leafNode.x,
           y: leafNode.y,
@@ -866,7 +1036,8 @@ export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fast
           color: leafNode.hasFlower ? `hsl(${leafNode.flowerHue}, 68%, 74%)` : fallFactor > 0.35 ? '#b37a3b' : '#7b5f38',
           material: Material.Litter,
           organic: litterCarbon,
-          mineral: litterNutrients,
+          mineralN: litterN,
+          mineralP: litterP,
           water: 0,
         });
       }
@@ -1519,22 +1690,94 @@ export function pushTreeNode(engine: TerrariumEngine,
   });
 }
 
-export function spawnRootSegment(engine: TerrariumEngine, p: Plant): void {
-  const tips = p.roots.filter((r) => r.isTip && r.depth < (TREE_SPECIES_SET.has(p.species) ? 19 : 7));
+/**
+ * Root tip growth with species architecture (tranche 7). Before this,
+ * each plant had a single root chain: a tip was replaced by one child
+ * and never branched. Now tips branch by order (structural axis ->
+ * laterals -> fine rootlets), direction follows architecture
+ * (taproot/fibrous/heart/shallow gravitropism) plus foraging
+ * (moisture, N/P — phosphorus especially, organic, mycelium; avoiding
+ * bedrock, compaction and anoxic saturation), segments are shorter,
+ * and each tip extends at a bounded speed (growProgress) so roots
+ * grow continuously instead of appearing in sections. Children only
+ * spawn from nearly fully extended tips.
+ */
+export function spawnRootSegment(engine: TerrariumEngine, p: Plant, fastInit = false): void {
+  const isTree = TREE_SPECIES_SET.has(p.species);
+  const arch = SPECIES_TRAITS[p.species].rootArchitecture;
+  const maxDepth = isTree ? 36 : 18;
+  const tips = p.roots.filter(
+    (r) => r.isTip && r.depth < maxDepth && (fastInit || (r.growProgress ?? 1) >= 0.92),
+  );
   if (tips.length === 0) return;
   const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
-  let bestAngle = tip.angle + (engine.rng.plants.next() - 0.5) * 0.7;
-  let bestScore = -999;
-  const len = (TREE_SPECIES_SET.has(p.species) ? 4.5 : 2.5) * SCALE.root;
+  const tipOrder = tip.order ?? 0;
+  // Lateral branching probability: fibrous systems branch profusely,
+  // a taproot axis mostly continues with occasional laterals, fine
+  // rootlets (order >= 2) rarely branch further.
+  const lateralProb =
+    tipOrder >= 2 ? 0.12
+    : arch === 'fibrous' ? 0.62
+    : arch === 'shallow' ? 0.5
+    : arch === 'heart' ? 0.42
+    : tipOrder === 0 ? 0.3 : 0.45;
+  const lateral = engine.rng.plants.next() < lateralProb;
+  const order = lateral ? tipOrder + 1 : tipOrder;
+  const baseLen = (isTree ? 2.15 : 1.45) * SCALE.root;
+  const len = baseLen * (order === 0 ? 1 : order === 1 ? 0.82 : 0.6) * (0.85 + engine.rng.plants.next() * 0.3);
+  const depthBelowSurface = tip.y - engine.surfaceY[clamp(Math.floor(tip.x), 0, engine.width - 1)];
+  // Architecture target direction (angle, pi/2 = straight down).
+  const side = tip.x >= p.baseX ? 1 : -1;
+  let targetAngle: number;
+  let gravWeight: number;
+  if (arch === 'taproot') {
+    targetAngle = order === 0 ? Math.PI / 2 : Math.PI / 2 + side * 0.85;
+    gravWeight = order === 0 ? 1.5 : 0.7;
+  } else if (arch === 'fibrous') {
+    targetAngle = Math.PI / 2 + side * 0.95;
+    gravWeight = 0.75;
+  } else if (arch === 'shallow') {
+    targetAngle = side > 0 ? 0.32 : Math.PI - 0.32;
+    gravWeight = 1.0;
+  } else {
+    targetAngle = Math.PI / 2 + side * 0.55;
+    gravWeight = 0.9;
+  }
+  // Shallow/fibrous systems penalise going deep; taproots reward it.
+  const depthScore = (depth: number): number =>
+    arch === 'taproot' ? Math.min(depth, 40) * 0.012
+    : arch === 'shallow' ? -Math.max(0, depth - 9) * 0.09
+    : arch === 'fibrous' ? -Math.max(0, depth - 13) * 0.06
+    : -Math.max(0, depth - 24) * 0.03;
 
-  for (let c = 0; c < 4; c++) {
-    const cand = tip.angle + (engine.rng.plants.next() - 0.5) * 1.25;
+  let bestAngle = tip.angle;
+  let bestScore = -999;
+  for (let c = 0; c < 5; c++) {
+    const spread = lateral ? 0.55 + engine.rng.plants.next() * 0.5 : 0.42;
+    const cand =
+      tip.angle +
+      (lateral ? (engine.rng.plants.next() < 0.5 ? -1 : 1) * spread : (engine.rng.plants.next() - 0.5) * spread);
     const nx = clamp(tip.x + Math.cos(cand) * len, 2, engine.width - 3);
     const ny = clamp(tip.y + Math.sin(cand) * len, engine.surfaceY[Math.floor(nx)] + 1, engine.height - 5);
-    const mat = engine.material[engine.idx(Math.floor(nx), Math.floor(ny))];
-    if (mat === Material.Bedrock || mat === Material.Air) continue;
     const ci = engine.idx(Math.floor(nx), Math.floor(ny));
-    const score = engine.moisture[ci] * 1.2 + engine.nutrients[ci] + engine.myceliumField[ci] * 0.7 + Math.sin(cand) * 0.35;
+    const mat = engine.material[ci];
+    if (mat === Material.Bedrock || mat === Material.Air) continue;
+    const anoxic = engine.moisture[ci] > SPECIES_TRAITS[p.species].wetTolerance + 0.08
+      ? (0.45 - engine.oxygenField[ci]) * 1.6
+      : 0;
+    const score =
+      engine.moisture[ci] * 1.05 +
+      engine.nitrogen[ci] * 0.75 +
+      engine.phosphorus[ci] * 1.7 +
+      engine.organic[ci] * 0.3 +
+      engine.myceliumField[ci] * 0.6 +
+      engine.oxygenField[ci] * 0.45 -
+      engine.compaction[ci] * 0.5 -
+      Math.max(0, anoxic) +
+      Math.cos(cand - targetAngle) * gravWeight +
+      depthScore(depthBelowSurface + Math.sin(cand) * len) +
+      phResponse(p.species, engine.phField[ci]) * 0.35 +
+      engine.rng.plants.next() * 0.18;
     if (score > bestScore) {
       bestScore = score;
       bestAngle = cand;
@@ -1544,7 +1787,6 @@ export function spawnRootSegment(engine: TerrariumEngine, p: Plant): void {
     tip.isTip = false;
     return;
   }
-
   const nx = clamp(tip.x + Math.cos(bestAngle) * len, 2, engine.width - 3);
   const ny = clamp(tip.y + Math.sin(bestAngle) * len, engine.surfaceY[Math.floor(nx)] + 0.9, engine.height - 5);
   const nr: RootNode = {
@@ -1554,12 +1796,18 @@ export function spawnRootSegment(engine: TerrariumEngine, p: Plant): void {
     parentId: tip.id,
     depth: tip.depth + 1,
     angle: bestAngle,
-    thickness: Math.max(0.26, tip.thickness * 0.87),
+    thickness: Math.max(0.13, tip.thickness * (lateral ? 0.58 : 0.93)),
     isTip: true,
     age: 0,
     mycorrhizal: engine.myceliumField[engine.idx(Math.floor(nx), Math.floor(ny))] > 0.22,
+    order,
+    segLength: Math.hypot(nx - tip.x, ny - tip.y),
+    growProgress: fastInit ? 1 : 0,
+    bornAt: engine.simTime,
   };
   if (nr.mycorrhizal) p.mycorrhizalLinks++;
   p.roots.push(nr);
-  tip.isTip = false;
+  // A lateral leaves the parent tip alive to continue its axis; a
+  // continuation replaces it. This is what makes a branching system.
+  if (!lateral) tip.isTip = false;
 }

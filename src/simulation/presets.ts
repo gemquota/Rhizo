@@ -14,6 +14,7 @@ import { createRngStreams, normaliseSeed } from './rng';
 import { SCALE, plantScaleFor } from './scale';
 import { updateMyceliumField } from './mycelium';
 import { updateLightField } from './light';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 
 export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: string = engine.seed): void {
   engine.preset = preset;
@@ -43,7 +44,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
   engine.material.fill(Material.Air);
   engine.moisture.fill(0);
   engine.organic.fill(0);
-  engine.nutrients.fill(0);
+  engine.nitrogen.fill(0);
+  engine.phosphorus.fill(0);
   engine.compaction.fill(0);
   engine.phField.fill(6.5);
   engine.oxygenField.fill(0.75);
@@ -71,7 +73,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       const frac = 0.03 + 0.97 * Math.pow(clamp(plant.maturity ?? 0, 0, 1), 1.15);
       plant.biomass = traits.biomass * individual * individual * frac;
     }
-    if (!Number.isFinite(plant.nutrientStore)) plant.nutrientStore = plant.biomass * 0.035;
+    if (!Number.isFinite(plant.nitrogenStore)) plant.nitrogenStore = plant.biomass * 0.035 * NITROGEN_SHARE;
+    if (!Number.isFinite(plant.phosphorusStore)) plant.phosphorusStore = plant.biomass * 0.035 * PHOSPHORUS_SHARE;
     if (!Number.isFinite(plant.lifespan)) plant.lifespan = traits.lifespan;
     if (!Number.isFinite(plant.health)) plant.health = 0.92;
     plant.stress = Number.isFinite(plant.stress) ? plant.stress : 0;
@@ -81,10 +84,11 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 };
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 };
     } else {
       if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
       if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
+      if (!Number.isFinite(plant.stressExposure.ph)) plant.stressExposure.ph = 0;
     }
     plant.interceptedLight = Number.isFinite(plant.interceptedLight) ? plant.interceptedLight : 0;
     plant.canopyHeight = Number.isFinite(plant.canopyHeight) ? plant.canopyHeight : 0;
@@ -92,7 +96,13 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     plant.fungalSupport = Number.isFinite(plant.fungalSupport) ? plant.fungalSupport : 0;
     plant.fungalCarbonPaid = Number.isFinite(plant.fungalCarbonPaid) ? plant.fungalCarbonPaid : 0;
     plant.fungalCarbonReceived = Number.isFinite(plant.fungalCarbonReceived) ? plant.fungalCarbonReceived : 0;
-    plant.fungalNutrientsReceived = Number.isFinite(plant.fungalNutrientsReceived) ? plant.fungalNutrientsReceived : 0;
+    plant.fungalNitrogenReceived = Number.isFinite(plant.fungalNitrogenReceived) ? plant.fungalNitrogenReceived : 0;
+    plant.fungalPhosphorusReceived = Number.isFinite(plant.fungalPhosphorusReceived) ? plant.fungalPhosphorusReceived : 0;
+    plant.stressPh = Number.isFinite(plant.stressPh) ? plant.stressPh : 0;
+    plant.rootPh = Number.isFinite(plant.rootPh) ? plant.rootPh : 6.4;
+    plant.limitingNutrient = plant.limitingNutrient ?? 'balanced';
+    plant.nitrogenBuffer = Number.isFinite(plant.nitrogenBuffer) ? plant.nitrogenBuffer : 0.43;
+    plant.phosphorusBuffer = Number.isFinite(plant.phosphorusBuffer) ? plant.phosphorusBuffer : 0.17;
     plant.fungalWaterReceived = Number.isFinite(plant.fungalWaterReceived) ? plant.fungalWaterReceived : 0;
   }
 
@@ -203,7 +213,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.material[i] = Material.Bedrock;
       engine.compaction[i] = 0.96;
       engine.moisture[i] = 0.18;
-      engine.nutrients[i] = 0.08;
+      engine.nitrogen[i] = 0.02;
+      engine.phosphorus[i] = 0.06; // apatite-bearing bedrock: P source
       engine.phField[i] = 7.4;
       engine.oxygenField[i] = 0.05;
       engine.strataLayer[i] = 0.1 + (H - y) * 0.008;
@@ -214,7 +225,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       const clayDepth = (y - clayTop) / Math.max(1, bedTop - clayTop);
       engine.compaction[i] = preset === 'floodplain' ? lerp(0.42, 0.68, clayDepth) : lerp(0.55, 0.85, clayDepth);
       engine.moisture[i] = preset === 'floodplain' ? 0.62 : preset === 'oldgrowth' ? 0.56 : 0.38;
-      engine.nutrients[i] = preset === 'floodplain' ? 0.34 : 0.3;
+      engine.nitrogen[i] = (preset === 'floodplain' ? 0.34 : 0.3) * NITROGEN_SHARE;
+      engine.phosphorus[i] = (preset === 'floodplain' ? 0.34 : 0.3) * PHOSPHORUS_SHARE;
       engine.organic[i] = preset === 'floodplain' ? 0.1 : 0.08;
       engine.phField[i] = 6.9 + Math.sin(x * 0.05) * 0.25;
       engine.oxygenField[i] = preset === 'floodplain' ? lerp(0.38, 0.12, clayDepth) : lerp(0.45, 0.14, clayDepth);
@@ -225,7 +237,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
       engine.material[i] = Material.Sand;
       engine.compaction[i] = preset === 'floodplain' ? 0.26 : 0.32;
       engine.moisture[i] = preset === 'floodplain' ? 0.58 : preset === 'oldgrowth' ? 0.5 : 0.32;
-      engine.nutrients[i] = preset === 'floodplain' ? 0.3 : 0.26;
+      engine.nitrogen[i] = (preset === 'floodplain' ? 0.3 : 0.26) * NITROGEN_SHARE;
+      engine.phosphorus[i] = (preset === 'floodplain' ? 0.3 : 0.26) * PHOSPHORUS_SHARE;
       engine.organic[i] = preset === 'floodplain' ? 0.16 : 0.12;
       engine.phField[i] = 6.6 + Math.cos(x * 0.06) * 0.2;
       engine.oxygenField[i] = preset === 'floodplain' ? 0.55 : 0.72;
@@ -243,10 +256,11 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
         preset === 'floodplain' ? lerp(0.92, 0.62, depthNorm)
         : preset === 'oldgrowth' ? lerp(0.94, 0.5, depthNorm)
         : lerp(0.72, 0.28, depthNorm);
-      engine.nutrients[i] =
-        preset === 'floodplain' ? lerp(0.82, 0.55, depthNorm)
+      const nutrientTotal =        preset === 'floodplain' ? lerp(0.82, 0.55, depthNorm)
         : preset === 'oldgrowth' ? lerp(0.8, 0.46, depthNorm)
         : lerp(0.56, 0.3, depthNorm);
+      engine.nitrogen[i] = nutrientTotal * NITROGEN_SHARE;
+      engine.phosphorus[i] = nutrientTotal * PHOSPHORUS_SHARE;
       engine.phField[i] =
         preset === 'floodplain' ? lerp(6.2, 6.6, depthNorm)
         : lerp(5.9, 6.5, depthNorm) + (preset === 'oldgrowth' ? -0.25 : 0);
@@ -261,7 +275,8 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
         engine.compaction[i] = 0.05;
         engine.moisture[i] = preset === 'floodplain' ? 0.8 : preset === 'oldgrowth' ? 0.62 : 0.44;
         engine.organic[i] = preset === 'floodplain' ? 0.97 : 0.96;
-        engine.nutrients[i] = preset === 'floodplain' ? 0.62 : 0.52;
+        engine.nitrogen[i] = (preset === 'floodplain' ? 0.62 : 0.52) * NITROGEN_SHARE;
+      engine.phosphorus[i] = (preset === 'floodplain' ? 0.62 : 0.52) * PHOSPHORUS_SHARE;
         engine.phField[i] = 5.6;
         engine.oxygenField[i] = 0.96;
         engine.strataLayer[i] = 0.96;
@@ -358,7 +373,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     // Rare predatory hammerhead flatworm
     engine.spawnFlatworm(242, engine.surfaceY[242] + 9);
 
-    for (let i = 0; i < 20; i++) engine.spawnSpringtail(18 + engine.rng.ecology.next() * 280);
+    for (let i = 0; i < 34; i++) engine.spawnSpringtail(18 + engine.rng.ecology.next() * 280);
     engine.spawnSnail(80);
     engine.spawnSnail(222);
     engine.spawnSnail(118);
@@ -420,7 +435,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     engine.spawnWormSpecies(82, engine.surfaceY[82] + 9, 'nightcrawler', 'Clitellate');
     engine.spawnWormSpecies(166, engine.surfaceY[166] + 6, 'red_wiggler', 'Clitellate');
     engine.spawnWormSpecies(244, engine.surfaceY[244] + 4, 'pot_worm', 'Adult');
-    for (let i = 0; i < 12; i++) engine.spawnSpringtail(30 + engine.rng.ecology.next() * 250);
+    for (let i = 0; i < 20; i++) engine.spawnSpringtail(30 + engine.rng.ecology.next() * 250);
     engine.spawnSlug(148);
     engine.spawnSnail(190);
     engine.spawnArthropod(72, engine.surfaceY[72], 'cockroach');
@@ -477,7 +492,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
     engine.spawnWormSpecies(286, engine.surfaceY[286] + 12, 'nightcrawler', 'Clitellate');
     engine.spawnFlatworm(88, engine.surfaceY[88] + 10);
     engine.spawnFlatworm(270, engine.surfaceY[270] + 10);
-    for (let i = 0; i < 24; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
+    for (let i = 0; i < 40; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
     for (const sx of [46, 116, 256, 292]) engine.spawnSnail(sx);
     for (const sx of [62, 132, 266]) engine.spawnSlug(sx);
     for (const x of [36, 78, 126, 260, 296]) engine.spawnArthropod(x, engine.surfaceY[x], 'cockroach');
@@ -567,7 +582,7 @@ export function loadPreset(engine: TerrariumEngine, preset: PresetId, seed: stri
 
     // Floodplain fauna (worm population topped up by seedWormPopulation).
     engine.spawnFlatworm(178, engine.surfaceY[178] + 5);
-    for (let i = 0; i < 22; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
+    for (let i = 0; i < 36; i++) engine.spawnSpringtail(14 + engine.rng.ecology.next() * 292);
     for (const sx of [52, 132, 224, 288]) engine.spawnSnail(sx);
     for (const sx of [72, 168, 258]) engine.spawnSlug(sx);
     for (const x of [42, 118, 206, 282]) engine.spawnArthropod(x, engine.surfaceY[x], 'cockroach');

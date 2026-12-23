@@ -7,7 +7,8 @@
  */
 import type { TerrariumEngine } from './engine';
 import { hash2D } from './constants';
-import { ghostRemaining, hyphaGrowthProgress } from './smoothing';
+import { ghostRemaining, tipDrawProgress } from './smoothing';
+import { HYPHA_TIP_SPEED, ROOT_TIP_SPEED } from './constants';
 import { Material, ViewLayer } from './types';
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -213,7 +214,7 @@ export function drawSubsurfaceSparkles(ctx: CanvasRenderingContext2D, engine: Te
 export function drawRoots(ctx: CanvasRenderingContext2D, engine: TerrariumEngine, sx: number, sy: number, layer: ViewLayer): void {
   ctx.save();
   ctx.lineCap = 'round';
-  const rootAlpha = layer === 'mycelium' ? 0.62 : layer === 'natural' ? 0.78 : 0.42;
+  const rootAlpha = layer === 'mycelium' ? 0.7 : layer === 'natural' ? 0.94 : 0.5;
 
   // Clonal horizontal runners / rhizomes / Aspen sucker cords linking mothers & daughter pups!
   for (const p of engine.plants) {
@@ -238,27 +239,50 @@ export function drawRoots(ctx: CanvasRenderingContext2D, engine: TerrariumEngine
     }
   }
 
+  const alpha = engine.renderAlpha();
   for (const p of engine.plants) {
     const map = new Map(p.roots.map((r) => [r.id, r]));
     for (const r of p.roots) {
       if (r.parentId === null) continue;
       const parent = map.get(r.parentId);
       if (!parent) continue;
+      // Tip extension from model progress: sections grow continuously
+      // from the parent endpoint, never appear whole.
+      const progress = tipDrawProgress(r.growProgress, r.segLength, ROOT_TIP_SPEED, alpha);
+      if (progress <= 0.01) continue;
+      const tipX = lerp(parent.x, r.x, progress);
+      const tipY = lerp(parent.y, r.y, progress);
       ctx.beginPath();
       ctx.moveTo(parent.x * sx, parent.y * sy);
       ctx.quadraticCurveTo(
-        ((parent.x + r.x) * 0.5 + (hash2D(r.id, p.id) - 0.5) * 1.4) * sx,
-        (parent.y + r.y) * 0.5 * sy,
-        r.x * sx,
-        r.y * sy,
+        lerp(parent.x, (parent.x + r.x) * 0.5 + (hash2D(r.id, p.id) - 0.5) * 0.9, progress) * sx,
+        lerp(parent.y, (parent.y + r.y) * 0.5, progress) * sy,
+        tipX * sx,
+        tipY * sy,
       );
-      ctx.lineWidth = Math.max(0.75, r.thickness * 0.85 * Math.sqrt(sx / 3));
-      ctx.strokeStyle = r.mycorrhizal ? `rgba(218, 198, 150, ${Math.min(0.94, rootAlpha + 0.14)})` : `rgba(168, 134, 96, ${rootAlpha})`;
+      ctx.lineWidth = Math.max(0.85, r.thickness * 1.05 * Math.sqrt(sx / 3) * (0.5 + 0.5 * progress));
+      ctx.strokeStyle = r.mycorrhizal ? `rgba(232, 214, 164, ${Math.min(0.97, rootAlpha + 0.1)})` : `rgba(214, 186, 140, ${rootAlpha})`;
       ctx.stroke();
-      if (r.mycorrhizal && (layer === 'natural' || layer === 'mycelium' || layer === 'nutrients')) {
+      // Root hairs on fine laterals at deep zoom (LOD: only when a
+      // cell is at least ~7px, so overview stays clean and fast).
+      if (sx >= 7 && (r.order ?? 0) >= 1 && progress > 0.6) {
+        ctx.strokeStyle = `rgba(226, 208, 170, ${rootAlpha * 0.55})`;
+        ctx.lineWidth = 0.5;
+        for (let k = 0; k < 3; k++) {
+          const t = 0.35 + k * 0.28;
+          const hx = lerp(parent.x, r.x, t * progress);
+          const hy = lerp(parent.y, r.y, t * progress);
+          const ha = r.angle + (hash2D(r.id * 3 + k, p.id) - 0.5) * 2.4;
+          ctx.beginPath();
+          ctx.moveTo(hx * sx, hy * sy);
+          ctx.lineTo((hx + Math.cos(ha) * 0.55) * sx, (hy + Math.sin(ha) * 0.55) * sy);
+          ctx.stroke();
+        }
+      }
+      if (r.mycorrhizal && progress > 0.7 && (layer === 'natural' || layer === 'mycelium' || layer === 'nutrients')) {
         ctx.fillStyle = layer === 'mycelium' ? 'rgba(246, 224, 156, 0.82)' : 'rgba(232, 212, 148, 0.48)';
         ctx.beginPath();
-        ctx.arc(r.x * sx, r.y * sy, layer === 'mycelium' ? 2.4 : 1.5, 0, Math.PI * 2);
+        ctx.arc(tipX * sx, tipY * sy, layer === 'mycelium' ? 2.4 : 1.5, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -297,7 +321,7 @@ export function drawMycelium(ctx: CanvasRenderingContext2D, engine: TerrariumEng
   }
 
   for (const h of engine.hyphae) {
-    const progress = hyphaGrowthProgress(h.bornAt, simTime, alpha);
+    const progress = tipDrawProgress(h.growProgress, h.segLength, HYPHA_TIP_SPEED, alpha);
     // Drawn tip position: parent → node interpolated by growth progress.
     let tipX = h.x;
     let tipY = h.y;
@@ -307,19 +331,9 @@ export function drawMycelium(ctx: CanvasRenderingContext2D, engine: TerrariumEng
         tipX = lerp(parent.x, h.x, progress);
         tipY = lerp(parent.y, h.y, progress);
         if (progress > 0.01) {
-          ctx.beginPath();
-          ctx.moveTo(parent.x * sx, parent.y * sy);
-          ctx.quadraticCurveTo(
-            lerp(parent.x, (parent.x + h.x) * 0.5 + (hash2D(h.id, 3.3) - 0.5) * 1.4, progress) * sx,
-            lerp(parent.y, (parent.y + h.y) * 0.5 + (hash2D(h.id, 7.1) - 0.5) * 1.1, progress) * sy,
-            tipX * sx,
-            tipY * sy,
-          );
           const phaseWeight = h.phase === 'Rhizomorph' ? 1.38 : h.phase === 'Mycorrhizal' ? 1.25 : h.phase === 'Germ' ? 0.65 : 1.0;
           const baseAlpha = spotlight ? Math.min(0.96, 0.35 + h.energy * 0.6) : Math.min(0.78, 0.22 + h.energy * 0.44);
-          // Fade and thicken in as the segment extends.
           const segAlpha = baseAlpha * (0.25 + 0.75 * progress);
-          ctx.lineWidth = Math.max(0.3, h.thickness * phaseWeight * (spotlight ? 1.15 : 0.82) * (0.45 + 0.55 * progress));
           const hue = hueByGenet.get(h.colonyId) ?? 44;
           const saturation = spotlight ? 52 : 34;
           const lightness =
@@ -330,8 +344,66 @@ export function drawMycelium(ctx: CanvasRenderingContext2D, engine: TerrariumEng
                 : h.phase === 'Germ'
                   ? 68
                   : 70;
-          ctx.strokeStyle = `hsla(${hue}, ${saturation}%, ${lightness}%, ${segAlpha})`;
-          ctx.stroke();
+          // Tapered, meandering segment (tranche 7 geometry): drawn as
+          // a filled ribbon along a bent quadratic curve, width
+          // tapering from parent diameter to a pointed tip — no long
+          // straight rounded-capsule sections. Diameter varies along
+          // the length via the taper; junctions get a small node disc.
+          const bend = h.bend ?? (hash2D(h.id, 3.3) - 0.5) * 0.6;
+          const segDx = h.x - parent.x;
+          const segDy = h.y - parent.y;
+          const segLenCells = Math.max(0.2, Math.hypot(segDx, segDy));
+          const perpX = -segDy / segLenCells;
+          const perpY = segDx / segLenCells;
+          const ctrlX = (parent.x + h.x) * 0.5 + perpX * bend;
+          const ctrlY = (parent.y + h.y) * 0.5 + perpY * bend;
+          const widthScale = phaseWeight * (spotlight ? 1.15 : 0.82) * (0.45 + 0.55 * progress) * Math.sqrt(Math.max(0.4, sx / 3));
+          const w0 = Math.max(0.22, parent.thickness * widthScale) * 0.5;
+          const w1 = Math.max(0.08, h.thickness * widthScale * (h.isTip ? 0.18 : 0.62)) * 0.5;
+          const steps = 3;
+          const leftPts: Array<[number, number]> = [];
+          const rightPts: Array<[number, number]> = [];
+          for (let k = 0; k <= steps; k++) {
+            const t = (k / steps) * progress;
+            const mt = 1 - t;
+            const px = mt * mt * parent.x + 2 * mt * t * ctrlX + t * t * h.x;
+            const py = mt * mt * parent.y + 2 * mt * t * ctrlY + t * t * h.y;
+            const w = lerp(w0, w1, k / steps);
+            leftPts.push([(px + (perpX * w) / sx) * sx, (py + (perpY * w) / sy) * sy]);
+            rightPts.push([(px - (perpX * w) / sx) * sx, (py - (perpY * w) / sy) * sy]);
+          }
+          ctx.beginPath();
+          ctx.moveTo(leftPts[0][0], leftPts[0][1]);
+          for (let k = 1; k <= steps; k++) ctx.lineTo(leftPts[k][0], leftPts[k][1]);
+          for (let k = steps; k >= 0; k--) ctx.lineTo(rightPts[k][0], rightPts[k][1]);
+          ctx.closePath();
+          ctx.fillStyle = `hsla(${hue}, ${saturation}%, ${lightness}%, ${segAlpha})`;
+          ctx.fill();
+          if ((h.order ?? 0) <= 1 && sx >= 5) {
+            ctx.beginPath();
+            ctx.arc(parent.x * sx, parent.y * sy, Math.max(0.5, w0 * 0.9), 0, Math.PI * 2);
+            ctx.fill();
+          }
+          // Septa: cross-walls along the segment at deep zoom.
+          if (sx >= 9 && progress > 0.5 && (h.order ?? 0) <= 1) {
+            ctx.strokeStyle = `hsla(${hue}, ${saturation}%, ${lightness - 18}%, ${segAlpha * 0.8})`;
+            ctx.lineWidth = 0.6;
+            const dx = h.x - parent.x;
+            const dy = h.y - parent.y;
+            const segPx = Math.hypot(dx, dy);
+            const septa = Math.floor(segPx / 0.85);
+            for (let k = 1; k <= septa; k++) {
+              const t = (k / (septa + 1)) * progress;
+              const cxp = parent.x + dx * t;
+              const cyp = parent.y + dy * t;
+              const px = (-dy / Math.max(0.01, segPx)) * 0.22;
+              const py = (dx / Math.max(0.01, segPx)) * 0.22;
+              ctx.beginPath();
+              ctx.moveTo((cxp - px) * sx, (cyp - py) * sy);
+              ctx.lineTo((cxp + px) * sx, (cyp + py) * sy);
+              ctx.stroke();
+            }
+          }
         }
       }
     }

@@ -34,7 +34,7 @@ for (const preset of presets) {
   if (metrics.plantCount > 110) problems.push(`plant cap ${metrics.plantCount}`);
   if (metrics.hyphaCount > 2600) problems.push(`hypha cap ${metrics.hyphaCount}`);
   if (metrics.wormCount > 150) problems.push(`worm cap ${metrics.wormCount}`);
-  for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
+  for (const resource of ['water', 'carbon', 'nitrogen', 'phosphorus', 'biomass'] as const) {
     const budget = metrics.budgets[resource];
     if (!(budget.storage >= 0) || !Number.isFinite(budget.storage)) problems.push(`${resource} storage`);
     if (budget.closureRelative >= 0.001) problems.push(`${resource} closure ${budget.closureRelative}`);
@@ -43,7 +43,7 @@ for (const preset of presets) {
     if (!Number.isFinite(plant.health) || plant.health <= 0 || plant.health > 1) problems.push('plant health');
     if (!Number.isFinite(plant.biomass) || plant.biomass < 0) problems.push('plant biomass');
   }
-  for (const field of [engine.moisture, engine.organic, engine.nutrients, engine.myceliumField]) {
+  for (const field of [engine.moisture, engine.organic, engine.nitrogen, engine.myceliumField]) {
     for (let i = 0; i < field.length; i++) {
       if (!Number.isFinite(field[i])) {
         problems.push('field NaN');

@@ -208,8 +208,8 @@ test('plants grow half as fast: 0.5x scale halves maturity/biomass progress', ()
   full.plantGrowthScale = 1.0; // pre-tranche-6 rate, identical conditions
   const startBiomass = half.computeMetrics().totalBiomass;
   const startNodes = half.plants.reduce((s, p) => s + p.nodes.length, 0);
-  half.advanceFixedSteps(18000); // 300 sim-seconds
-  full.advanceFixedSteps(18000);
+  half.advanceFixedSteps(7200); // 120 sim-seconds (before nutrient-replete biomass saturation masks the rate)
+  full.advanceFixedSteps(7200);
   const halfGain = half.computeMetrics().totalBiomass - startBiomass;
   const fullGain = full.computeMetrics().totalBiomass - startBiomass;
   const halfNodes = half.plants.reduce((s, p) => s + p.nodes.length, 0) - startNodes;

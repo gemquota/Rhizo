@@ -14,6 +14,7 @@ import { SNAPSHOT_VERSION, SNAPSHOT_KIND, WorldSnapshot, SnapshotError, encodeBy
 import { createRngStreams, rngStreamStates, restoreRngStreams, normaliseSeed } from './rng';
 import { plantScaleFor } from './scale';
 import { createGenet } from './mycelium';
+import { NITROGEN_SHARE, PHOSPHORUS_SHARE } from './chemistry';
 import { updateLightField } from './light';
 
 // ---------------- SNAPSHOT SAVE / LOAD ----------------
@@ -62,7 +63,8 @@ export function serializeSnapshot(engine: TerrariumEngine): WorldSnapshot {
       material: encodeBytes(engine.material),
       moisture: encodeBytes(quantise01(engine.moisture)),
       organic: encodeBytes(quantise01(engine.organic)),
-      nutrients: encodeBytes(quantise01(engine.nutrients)),
+      nitrogen: encodeBytes(quantise01(engine.nitrogen)),
+      phosphorus: encodeBytes(quantise01(engine.phosphorus)),
       compaction: encodeBytes(quantise01(engine.compaction)),
       ph: encodeBytes(quantisePh(engine.phField)),
       oxygen: encodeBytes(quantise01(engine.oxygenField)),
@@ -125,7 +127,14 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   const material = decodeBytes(snap.fields.material, size, 'material');
   const moisture = decodeBytes(snap.fields.moisture, size, 'moisture');
   const organic = decodeBytes(snap.fields.organic, size, 'organic');
-  const nutrients = decodeBytes(snap.fields.nutrients, size, 'nutrients');
+  const nitrogenField = snap.fields.nitrogen ? decodeBytes(snap.fields.nitrogen, size, 'nitrogen') : null;
+  const phosphorusField = snap.fields.phosphorus ? decodeBytes(snap.fields.phosphorus, size, 'phosphorus') : null;
+  const legacyNutrients = !nitrogenField && snap.fields.nutrients
+    ? decodeBytes(snap.fields.nutrients, size, 'nutrients')
+    : null;
+  if (!legacyNutrients && (!nitrogenField || !phosphorusField)) {
+    throw new SnapshotError('Snapshot field "nitrogen"/"phosphorus" is missing');
+  }
   const compaction = decodeBytes(snap.fields.compaction, size, 'compaction');
   const ph = decodeBytes(snap.fields.ph, size, 'ph');
   const oxygen = decodeBytes(snap.fields.oxygen, size, 'oxygen');
@@ -167,7 +176,18 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   engine.material.set(material);
   dequantise01(moisture, engine.moisture);
   dequantise01(organic, engine.organic);
-  dequantise01(nutrients, engine.nutrients);
+  if (nitrogenField && phosphorusField) {
+    dequantise01(nitrogenField, engine.nitrogen);
+    dequantise01(phosphorusField, engine.phosphorus);
+  } else if (legacyNutrients) {
+    // Pre-tranche-7 snapshot: split the combined nutrient field into
+    // nitrogen/phosphorus at the documented 72:28 tissue ratio.
+    for (let i = 0; i < size; i++) {
+      const total = legacyNutrients[i] / 255;
+      engine.nitrogen[i] = total * NITROGEN_SHARE;
+      engine.phosphorus[i] = total * PHOSPHORUS_SHARE;
+    }
+  }
   dequantise01(compaction, engine.compaction);
   dequantisePh(ph, engine.phField);
   dequantise01(oxygen, engine.oxygenField);
@@ -226,7 +246,16 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
       const frac = 0.03 + 0.97 * Math.pow(clamp(plant.maturity ?? 0, 0, 1), 1.15);
       plant.biomass = traits.biomass * individual * individual * frac;
     }
-    if (!Number.isFinite(plant.nutrientStore)) plant.nutrientStore = plant.biomass * 0.035;
+    // Legacy combined nutrient pools split 72:28 into N/P.
+    const legacyPlant = plant as unknown as Record<string, unknown>;
+    const legacyBuffer = typeof legacyPlant.nutrientBuffer === 'number' ? legacyPlant.nutrientBuffer : null;
+    const legacyStore = typeof legacyPlant.nutrientStore === 'number' ? legacyPlant.nutrientStore : null;
+    if (!Number.isFinite(plant.nitrogenBuffer)) plant.nitrogenBuffer = (legacyBuffer ?? 0.6) * NITROGEN_SHARE;
+    if (!Number.isFinite(plant.phosphorusBuffer)) plant.phosphorusBuffer = (legacyBuffer ?? 0.6) * PHOSPHORUS_SHARE;
+    if (!Number.isFinite(plant.nitrogenStore)) plant.nitrogenStore = (legacyStore ?? plant.biomass * 0.035) * NITROGEN_SHARE;
+    if (!Number.isFinite(plant.phosphorusStore)) plant.phosphorusStore = (legacyStore ?? plant.biomass * 0.035) * PHOSPHORUS_SHARE;
+    delete legacyPlant.nutrientBuffer;
+    delete legacyPlant.nutrientStore;
     if (!Number.isFinite(plant.lifespan)) plant.lifespan = traits.lifespan;
     if (!Number.isFinite(plant.health)) plant.health = 0.92;
     plant.stress = Number.isFinite(plant.stress) ? plant.stress : 0;
@@ -236,10 +265,11 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     plant.stressLight = Number.isFinite(plant.stressLight) ? plant.stressLight : 0;
     plant.stressAge = Number.isFinite(plant.stressAge) ? plant.stressAge : 0;
     if (!plant.stressExposure || typeof plant.stressExposure !== 'object') {
-      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 };
+      plant.stressExposure = { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 };
     } else {
       if (!Number.isFinite(plant.stressExposure.waterlogging)) plant.stressExposure.waterlogging = 0;
       if (!Number.isFinite(plant.stressExposure.shade)) plant.stressExposure.shade = 0;
+      if (!Number.isFinite(plant.stressExposure.ph)) plant.stressExposure.ph = 0;
     }
     plant.interceptedLight = Number.isFinite(plant.interceptedLight) ? plant.interceptedLight : 0;
     plant.canopyHeight = Number.isFinite(plant.canopyHeight) ? plant.canopyHeight : 0;
@@ -247,7 +277,15 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     plant.fungalSupport = Number.isFinite(plant.fungalSupport) ? plant.fungalSupport : 0;
     plant.fungalCarbonPaid = Number.isFinite(plant.fungalCarbonPaid) ? plant.fungalCarbonPaid : 0;
     plant.fungalCarbonReceived = Number.isFinite(plant.fungalCarbonReceived) ? plant.fungalCarbonReceived : 0;
-    plant.fungalNutrientsReceived = Number.isFinite(plant.fungalNutrientsReceived) ? plant.fungalNutrientsReceived : 0;
+    plant.fungalNitrogenReceived = Number.isFinite(plant.fungalNitrogenReceived) ? plant.fungalNitrogenReceived : 0;
+    plant.fungalPhosphorusReceived = Number.isFinite(plant.fungalPhosphorusReceived) ? plant.fungalPhosphorusReceived : 0;
+    plant.stressPh = Number.isFinite(plant.stressPh) ? plant.stressPh : 0;
+    plant.rootPh = Number.isFinite(plant.rootPh) ? plant.rootPh : 6.4;
+    plant.limitingNutrient = plant.limitingNutrient ?? 'balanced';
+    for (const root of plant.roots ?? []) {
+      if (!Number.isFinite(root.growProgress)) root.growProgress = 1;
+      if (!Number.isFinite(root.order)) root.order = 0;
+    }
     plant.fungalWaterReceived = Number.isFinite(plant.fungalWaterReceived) ? plant.fungalWaterReceived : 0;
   }
 
@@ -285,12 +323,21 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
           ? 1
           : 0.35;
       genet.reserveCarbon = Number.isFinite(genet.reserveCarbon) ? genet.reserveCarbon : 0.5;
-      genet.nutrientPool = Number.isFinite(genet.nutrientPool) ? genet.nutrientPool : 0;
+      const legacyGenet = genet as unknown as Record<string, unknown>;
+      const legacyPool = typeof legacyGenet.nutrientPool === 'number' ? legacyGenet.nutrientPool : 0;
+      genet.nitrogenPool = Number.isFinite(genet.nitrogenPool) ? genet.nitrogenPool : legacyPool * NITROGEN_SHARE;
+      genet.phosphorusPool = Number.isFinite(genet.phosphorusPool) ? genet.phosphorusPool : legacyPool * PHOSPHORUS_SHARE;
+      delete legacyGenet.nutrientPool;
+      genet.phOptimum = Number.isFinite(genet.phOptimum) ? genet.phOptimum : 5.6;
+      const legacyDelivered = typeof legacyGenet.nutrientsDelivered === 'number' ? legacyGenet.nutrientsDelivered : 0;
+      genet.nitrogenDelivered = Number.isFinite(genet.nitrogenDelivered) ? genet.nitrogenDelivered : legacyDelivered * NITROGEN_SHARE;
+      genet.phosphorusDelivered = Number.isFinite(genet.phosphorusDelivered) ? genet.phosphorusDelivered : legacyDelivered * PHOSPHORUS_SHARE;
+      delete legacyGenet.nutrientsDelivered;
       genet.waterPool = Number.isFinite(genet.waterPool) ? genet.waterPool : 0;
       genet.biomass = Number.isFinite(genet.biomass) ? genet.biomass : genet.nodeCount * HYPHA_CARBON;
       genet.starvation = Number.isFinite(genet.starvation) ? genet.starvation : 0;
       for (const key of [
-        'carbonReceived', 'carbonSubsidised', 'nutrientsDelivered', 'waterDelivered',
+        'carbonReceived', 'carbonSubsidised', 'waterDelivered',
         'saprotrophicCarbon', 'maintenancePaid', 'hyphaeGrown', 'hyphaeRegressed',
         'mushroomsFruited', 'nodeCount', 'tipCount', 'dockedLinks', 'linkedPlants',
       ] as const) {
@@ -310,6 +357,17 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     engine.myceliumOwnerStrength[ci] = Math.max(engine.myceliumOwnerStrength[ci], 0.36);
   }
 
+  for (const h of engine.hyphae) {
+    if (!Number.isFinite(h.growProgress)) h.growProgress = 1;
+    if (!Number.isFinite(h.order)) h.order = 0;
+  }
+  for (const sp of engine.splashes) {
+    if (sp.mineral !== undefined && sp.mineralN === undefined) {
+      sp.mineralN = sp.mineral * NITROGEN_SHARE;
+      sp.mineralP = sp.mineral * PHOSPHORUS_SHARE;
+      delete sp.mineral;
+    }
+  }
   engine.hyphaMap.clear();
   engine.hyphaChildren.clear();
   engine.dockedHyphaCount = 0;
@@ -348,6 +406,31 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
   engine.activeFaunaBrush = snap.activeFaunaBrush as FaunaBrushId;
   if (snap.ledger && !synthesisedGenets) {
     engine.ledger = JSON.parse(JSON.stringify(snap.ledger)) as BudgetLedgerState;
+    // Legacy ledger: split the combined nutrients account 72:28.
+    const legacyLedger = engine.ledger as unknown as {
+      initial: Record<string, number>; inputs: Record<string, number>;
+      outputs: Record<string, number>; fluxes: Record<string, number>;
+    };
+    for (const section of ['initial', 'inputs', 'outputs'] as const) {
+      const rec = legacyLedger[section];
+      if (typeof rec.nutrients === 'number') {
+        rec.nitrogen = (rec.nitrogen ?? 0) + rec.nutrients * NITROGEN_SHARE;
+        rec.phosphorus = (rec.phosphorus ?? 0) + rec.nutrients * PHOSPHORUS_SHARE;
+        delete rec.nutrients;
+      }
+      rec.nitrogen = Number.isFinite(rec.nitrogen) ? rec.nitrogen : 0;
+      rec.phosphorus = Number.isFinite(rec.phosphorus) ? rec.phosphorus : 0;
+    }
+    for (const key of Object.keys(legacyLedger.fluxes)) {
+      if (key.startsWith('nutrients.')) {
+        const name = key.slice('nutrients.'.length);
+        legacyLedger.fluxes[`nitrogen.${name}`] =
+          (legacyLedger.fluxes[`nitrogen.${name}`] ?? 0) + legacyLedger.fluxes[key] * NITROGEN_SHARE;
+        legacyLedger.fluxes[`phosphorus.${name}`] =
+          (legacyLedger.fluxes[`phosphorus.${name}`] ?? 0) + legacyLedger.fluxes[key] * PHOSPHORUS_SHARE;
+        delete legacyLedger.fluxes[key];
+      }
+    }
     // Death-cause keys added after a snapshot was taken default to 0.
     const deaths = engine.ledger.plantDeathsByCause;
     deaths.drought = Number.isFinite(deaths.drought) ? deaths.drought : 0;
@@ -355,6 +438,7 @@ export function restoreSnapshot(engine: TerrariumEngine, input: string | unknown
     deaths.starvation = Number.isFinite(deaths.starvation) ? deaths.starvation : 0;
     deaths.senescence = Number.isFinite(deaths.senescence) ? deaths.senescence : 0;
     deaths.shade = Number.isFinite(deaths.shade) ? deaths.shade : 0;
+    deaths.ph = Number.isFinite(deaths.ph) ? deaths.ph : 0;
     engine.ledgerActive = true;
   } else {
     // v1 snapshot: start a fresh ledger from the restored storage.
@@ -371,6 +455,7 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
   let mSum = 0;
   let oSum = 0;
   let nSum = 0;
+  let pSum = 0;
   let phSum = 0;
   let waterVol = 0;
   for (let x = 0; x < engine.width; x++) waterVol += engine.surfaceWater[x];
@@ -381,7 +466,8 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
       soilCount++;
       mSum += engine.moisture[i];
       oSum += engine.organic[i];
-      nSum += engine.nutrients[i];
+      nSum += engine.nitrogen[i];
+      pSum += engine.phosphorus[i];
       phSum += engine.phField[i];
     }
   }
@@ -425,7 +511,8 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
     incomingLight: engine.incomingLightNow,
     fungalBiomass: engine.genets.reduce((sum, g) => sum + g.biomass, 0),
     fungalReserve: engine.genets.reduce((sum, g) => sum + g.reserveCarbon, 0),
-    fungalNutrientPool: engine.genets.reduce((sum, g) => sum + g.nutrientPool, 0),
+    fungalNitrogenPool: engine.genets.reduce((sum, g) => sum + g.nitrogenPool, 0),
+    fungalPhosphorusPool: engine.genets.reduce((sum, g) => sum + g.phosphorusPool, 0),
     fungalWaterPool: engine.genets.reduce((sum, g) => sum + g.waterPool, 0),
     genets: engine.genets
       .map((g) => ({ ...g }))
@@ -461,7 +548,10 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
     pollinatorCount: engine.pollinators.length,
     avgMoisture: soilCount ? Math.round((mSum / soilCount) * 100) : 0,
     avgOrganic,
-    avgNutrients: soilCount ? Math.round((nSum / soilCount) * 100) : 0,
+    avgNitrogen: soilCount ? Math.round((nSum / soilCount) * 100) : 0,
+    avgPhosphorus: soilCount ? Math.round((pSum / soilCount) * 100) : 0,
+    nitrogenLimitedPlants: engine.plants.filter((p) => p.limitingNutrient === 'nitrogen').length,
+    phosphorusLimitedPlants: engine.plants.filter((p) => p.limitingNutrient === 'phosphorus').length,
     avgPh: soilCount ? Math.round((phSum / soilCount) * 10) / 10 : 6.5,
     surfaceWaterVol: Math.round(waterVol * 10) / 10,
     floodDepth: waterVol / engine.width,
@@ -484,7 +574,8 @@ export function computeMetrics(engine: TerrariumEngine): SimMetrics {
       engine.ledger.plantDeathsByCause.waterlogging +
       engine.ledger.plantDeathsByCause.starvation +
       engine.ledger.plantDeathsByCause.senescence +
-      (engine.ledger.plantDeathsByCause.shade ?? 0),
+      (engine.ledger.plantDeathsByCause.shade ?? 0) +
+      (engine.ledger.plantDeathsByCause.ph ?? 0),
     plantDeathsByCause: { ...engine.ledger.plantDeathsByCause },
     avgPlantHealth: engine.plants.length ? healthSum / engine.plants.length : 1,
     totalBiomass: biomassSum,

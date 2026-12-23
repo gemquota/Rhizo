@@ -12,7 +12,7 @@ import type { BudgetLedgerState, PresetId, SimParams } from './types';
  * Entities (plants, hyphae, fauna, particles) are stored as plain JSON.
  */
 
-export const SNAPSHOT_VERSION = 2;
+export const SNAPSHOT_VERSION = 3;
 /** Oldest snapshot version this build can still restore (migrated on load). */
 export const MIN_SNAPSHOT_VERSION = 1;
 export const SNAPSHOT_KIND = 'rhizosphere-snapshot';
@@ -58,7 +58,10 @@ export interface WorldSnapshot {
     material: string;
     moisture: string;
     organic: string;
-    nutrients: string;
+    /** Legacy combined nutrients (v1/v2); split 72:28 into N/P on restore. */
+    nutrients?: string;
+    nitrogen?: string;
+    phosphorus?: string;
     compaction: string;
     ph: string;
     oxygen: string;

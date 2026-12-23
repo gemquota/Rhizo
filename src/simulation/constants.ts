@@ -36,7 +36,7 @@ export function valueNoise1D(x: number, seed: number): number {
  */
 export const PLANT_GROWTH_RATE_SCALE = 0.5;
 
-export const MAX_HYPHAE = 2600;
+export const MAX_HYPHAE = 5600;
 export const MAX_PULSES = 340;
 export const MAX_PLANTS = 110;
 export const MAX_RAIN = 620;
@@ -44,12 +44,18 @@ export const MAX_SPLASH = 520;
 export const MAX_SPORES = 220;
 export const MAX_MUSHROOMS = 64;
 /** Worm carrying capacity: smaller worms, many more of them. */
-export const MAX_WORMS = 150;
+export const MAX_WORMS = 260; // tranche 7: half-size worms, more of them
 export const MAX_COCOONS = 72;
 /** Carbon held in one mushroom fruiting body, in budget units. */
 export const MUSHROOM_CARBON = 0.16;
 /** Structural carbon in one hyphal segment, in budget units. */
-export const HYPHA_CARBON = 0.006;
+export const HYPHA_CARBON = 0.0027;
+/** Hyphal tip extension speed, cells per sim-second. Segment growth
+ * progress advances at this bounded rate in the model, so sections
+ * extend continuously instead of shooting in whole (tranche 7). */
+export const HYPHA_TIP_SPEED = 1.7;
+/** Root tip extension speed, cells per sim-second (slower than hyphae). */
+export const ROOT_TIP_SPEED = 0.85;
 /** Reserve carbon a genet keeps back before it will fruit. */
 export const FRUITING_RESERVE_FLOOR = 0.55;
 
@@ -149,35 +155,45 @@ export const CLONAL_SPECIES_SET: ReadonlySet<PlantSpecies> = new Set(CLONAL_SPEC
  * and leafDensity is the crown extinction trait (dense oak/willow
  * crowns shade the ground far more than sparse pine needles).
  */
-export const SPECIES_TRAITS: Record<
-  PlantSpecies,
-  { lifespan: number; biomass: number; lightNeed: number; waterNeed: number; wetTolerance: number; shadeTolerance: number; leafDensity: number }
-> = {
-  oak: { lifespan: 3400, biomass: 34, lightNeed: 0.42, waterNeed: 0.5, wetTolerance: 0.78, shadeTolerance: 0.55, leafDensity: 1.0 },
-  birch: { lifespan: 1900, biomass: 22, lightNeed: 0.5, waterNeed: 0.52, wetTolerance: 0.72, shadeTolerance: 0.3, leafDensity: 0.7 },
-  pine: { lifespan: 3200, biomass: 28, lightNeed: 0.48, waterNeed: 0.38, wetTolerance: 0.62, shadeTolerance: 0.25, leafDensity: 0.6 },
-  willow: { lifespan: 2300, biomass: 27, lightNeed: 0.44, waterNeed: 0.78, wetTolerance: 0.95, shadeTolerance: 0.45, leafDensity: 1.05 },
-  aspen: { lifespan: 1700, biomass: 20, lightNeed: 0.52, waterNeed: 0.5, wetTolerance: 0.7, shadeTolerance: 0.28, leafDensity: 0.75 },
-  shrub: { lifespan: 1100, biomass: 7, lightNeed: 0.38, waterNeed: 0.45, wetTolerance: 0.75, shadeTolerance: 0.6, leafDensity: 0.9 },
-  bush: { lifespan: 1000, biomass: 6, lightNeed: 0.4, waterNeed: 0.46, wetTolerance: 0.75, shadeTolerance: 0.55, leafDensity: 0.9 },
-  grass: { lifespan: 520, biomass: 1.1, lightNeed: 0.46, waterNeed: 0.42, wetTolerance: 0.8, shadeTolerance: 0.35, leafDensity: 0.7 },
-  fern: { lifespan: 850, biomass: 2.2, lightNeed: 0.18, waterNeed: 0.62, wetTolerance: 0.88, shadeTolerance: 0.9, leafDensity: 0.8 },
-  wildflower: { lifespan: 300, biomass: 0.9, lightNeed: 0.5, waterNeed: 0.44, wetTolerance: 0.7, shadeTolerance: 0.3, leafDensity: 0.65 },
-  vine: { lifespan: 950, biomass: 4.5, lightNeed: 0.34, waterNeed: 0.48, wetTolerance: 0.78, shadeTolerance: 0.65, leafDensity: 0.85 },
-  agave: { lifespan: 1400, biomass: 3.2, lightNeed: 0.58, waterNeed: 0.16, wetTolerance: 0.45, shadeTolerance: 0.15, leafDensity: 0.8 },
-  reed: { lifespan: 650, biomass: 2.4, lightNeed: 0.46, waterNeed: 0.85, wetTolerance: 0.98, shadeTolerance: 0.35, leafDensity: 0.75 },
-  anubias: { lifespan: 800, biomass: 1.6, lightNeed: 0.22, waterNeed: 0.95, wetTolerance: 1.0, shadeTolerance: 0.85, leafDensity: 0.7 },
-  lily: { lifespan: 700, biomass: 1.8, lightNeed: 0.52, waterNeed: 0.95, wetTolerance: 1.0, shadeTolerance: 0.35, leafDensity: 0.8 },
-  moss: { lifespan: 900, biomass: 0.7, lightNeed: 0.14, waterNeed: 0.5, wetTolerance: 0.9, shadeTolerance: 0.92, leafDensity: 0.5 },
+export type RootArchitecture = 'taproot' | 'fibrous' | 'heart' | 'shallow';
+
+export interface SpeciesTraits {
+  lifespan: number; biomass: number; lightNeed: number; waterNeed: number;
+  wetTolerance: number; shadeTolerance: number; leafDensity: number;
+  /** Soil pH optimum and tolerance width (tranche 7): pine/moss/fern
+   * are acidophiles, agave/aspen/grass calcicoles. */
+  phOptimum: number; phTolerance: number;
+  /** Root system architecture: taproot (deep axis), fibrous (dense
+   * shallow cone), heart (mixed), shallow (lateral mat). */
+  rootArchitecture: RootArchitecture;
+}
+
+export const SPECIES_TRAITS: Record<PlantSpecies, SpeciesTraits> = {
+  oak: { lifespan: 3400, biomass: 34, lightNeed: 0.42, waterNeed: 0.5, wetTolerance: 0.78, shadeTolerance: 0.55, leafDensity: 1.0, phOptimum: 6.2, phTolerance: 1.35, rootArchitecture: 'taproot' },
+  birch: { lifespan: 1900, biomass: 22, lightNeed: 0.5, waterNeed: 0.52, wetTolerance: 0.72, shadeTolerance: 0.3, leafDensity: 0.7, phOptimum: 5.6, phTolerance: 1.15, rootArchitecture: 'shallow' },
+  pine: { lifespan: 3200, biomass: 28, lightNeed: 0.48, waterNeed: 0.38, wetTolerance: 0.62, shadeTolerance: 0.25, leafDensity: 0.6, phOptimum: 5.0, phTolerance: 1.15, rootArchitecture: 'taproot' },
+  willow: { lifespan: 2300, biomass: 27, lightNeed: 0.44, waterNeed: 0.78, wetTolerance: 0.95, shadeTolerance: 0.45, leafDensity: 1.05, phOptimum: 6.4, phTolerance: 1.4, rootArchitecture: 'shallow' },
+  aspen: { lifespan: 1700, biomass: 20, lightNeed: 0.52, waterNeed: 0.5, wetTolerance: 0.7, shadeTolerance: 0.28, leafDensity: 0.75, phOptimum: 6.8, phTolerance: 1.15, rootArchitecture: 'shallow' },
+  shrub: { lifespan: 1100, biomass: 7, lightNeed: 0.38, waterNeed: 0.45, wetTolerance: 0.75, shadeTolerance: 0.6, leafDensity: 0.9, phOptimum: 6.2, phTolerance: 1.3, rootArchitecture: 'heart' },
+  bush: { lifespan: 1000, biomass: 6, lightNeed: 0.4, waterNeed: 0.46, wetTolerance: 0.75, shadeTolerance: 0.55, leafDensity: 0.9, phOptimum: 6.3, phTolerance: 1.25, rootArchitecture: 'heart' },
+  grass: { lifespan: 520, biomass: 1.1, lightNeed: 0.46, waterNeed: 0.42, wetTolerance: 0.8, shadeTolerance: 0.35, leafDensity: 0.7, phOptimum: 6.6, phTolerance: 1.25, rootArchitecture: 'fibrous' },
+  fern: { lifespan: 850, biomass: 2.2, lightNeed: 0.18, waterNeed: 0.62, wetTolerance: 0.88, shadeTolerance: 0.9, leafDensity: 0.8, phOptimum: 5.4, phTolerance: 1.2, rootArchitecture: 'heart' },
+  wildflower: { lifespan: 300, biomass: 0.9, lightNeed: 0.5, waterNeed: 0.44, wetTolerance: 0.7, shadeTolerance: 0.3, leafDensity: 0.65, phOptimum: 6.5, phTolerance: 1.15, rootArchitecture: 'fibrous' },
+  vine: { lifespan: 950, biomass: 4.5, lightNeed: 0.34, waterNeed: 0.48, wetTolerance: 0.78, shadeTolerance: 0.65, leafDensity: 0.85, phOptimum: 6.1, phTolerance: 1.3, rootArchitecture: 'heart' },
+  agave: { lifespan: 1400, biomass: 3.2, lightNeed: 0.58, waterNeed: 0.16, wetTolerance: 0.45, shadeTolerance: 0.15, leafDensity: 0.8, phOptimum: 7.3, phTolerance: 1.1, rootArchitecture: 'taproot' },
+  reed: { lifespan: 650, biomass: 2.4, lightNeed: 0.46, waterNeed: 0.85, wetTolerance: 0.98, shadeTolerance: 0.35, leafDensity: 0.75, phOptimum: 6.6, phTolerance: 1.4, rootArchitecture: 'fibrous' },
+  anubias: { lifespan: 800, biomass: 1.6, lightNeed: 0.22, waterNeed: 0.95, wetTolerance: 1.0, shadeTolerance: 0.85, leafDensity: 0.7, phOptimum: 6.2, phTolerance: 1.4, rootArchitecture: 'shallow' },
+  lily: { lifespan: 700, biomass: 1.8, lightNeed: 0.52, waterNeed: 0.95, wetTolerance: 1.0, shadeTolerance: 0.35, leafDensity: 0.8, phOptimum: 6.4, phTolerance: 1.4, rootArchitecture: 'shallow' },
+  moss: { lifespan: 900, biomass: 0.7, lightNeed: 0.14, waterNeed: 0.5, wetTolerance: 0.9, shadeTolerance: 0.92, leafDensity: 0.5, phOptimum: 5.2, phTolerance: 1.25, rootArchitecture: 'fibrous' },
 };
 
 export function emptyLedger(): BudgetLedgerState {
   return {
-    initial: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
-    inputs: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
-    outputs: { water: 0, carbon: 0, nutrients: 0, biomass: 0 },
+    initial: { water: 0, carbon: 0, nitrogen: 0, phosphorus: 0, biomass: 0 },
+    inputs: { water: 0, carbon: 0, nitrogen: 0, phosphorus: 0, biomass: 0 },
+    outputs: { water: 0, carbon: 0, nitrogen: 0, phosphorus: 0, biomass: 0 },
     fluxes: {},
-    plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0 },
+    plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0, shade: 0, ph: 0 },
   };
 }
 
