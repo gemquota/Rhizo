@@ -1,6 +1,14 @@
 import { Maximize2, Minus, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
+import { ExperimentPanel, ExperimentView } from './components/ExperimentPanel';
+import { ParamKey } from './components/paramDefs';
+import {
+  ExperimentSession,
+  experimentCsv,
+  TreatmentParamKey,
+  treatmentSummary,
+} from './simulation/experiment';
 import { TerrariumEngine } from './simulation/engine';
 import { DEFAULT_SEED, normaliseSeed } from './simulation/rng';
 import { CameraState, TerrariumRenderer } from './simulation/renderer';
@@ -90,6 +98,12 @@ const INITIAL_METRICS: SimMetrics = {
   hyphaCount: 0,
   mycorrhizalLinks: 0,
   mushroomCount: 0,
+  genetCount: 0,
+  fungalBiomass: 0,
+  fungalReserve: 0,
+  fungalNutrientPool: 0,
+  fungalWaterPool: 0,
+  genets: [],
   wormCount: 0,
   wormSpeciesCounts: { nightcrawler: 0, red_wiggler: 0, pot_worm: 0 },
   cocoonCount: 0,
@@ -128,7 +142,7 @@ const INITIAL_METRICS: SimMetrics = {
   },
   budgetFluxes: {},
   plantDeaths: 0,
-  plantDeathsByCause: { drought: 0, starvation: 0, senescence: 0 },
+  plantDeathsByCause: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 },
   avgPlantHealth: 1,
   totalBiomass: 0,
 };
@@ -238,6 +252,12 @@ export default function App() {
   const [probe, setProbe] = useState<ProbeReading | null>(null);
   const [probePos, setProbePos] = useState<{ x: number; y: number } | null>(null);
   const [metrics, setMetrics] = useState<SimMetrics>(INITIAL_METRICS);
+  const [experimentActive, setExperimentActive] = useState(false);
+  const [experimentView, setExperimentView] = useState<ExperimentView>('split');
+  const [treatmentKey, setTreatmentKey] = useState<ParamKey>('rainfall');
+  const [paramsB, setParamsB] = useState<SimParams | null>(null);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [experimentElapsed, setExperimentElapsed] = useState(0);
 
   const cameraRef = useRef<CameraState>({ ...DEFAULT_CAMERA });
   const stageSizeRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -249,6 +269,13 @@ export default function App() {
   const pinchStartZoomRef = useRef<number>(1);
   const panLastRef = useRef<{ x: number; y: number } | null>(null);
   const brushTimerRef = useRef(0);
+  const sessionRef = useRef<ExperimentSession | null>(null);
+  const experimentViewRef = useRef<ExperimentView>('split');
+  const rendererBRef = useRef<TerrariumRenderer | null>(null);
+  const offscreenARef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenBRef = useRef<HTMLCanvasElement | null>(null);
+  const brushEngineRef = useRef<TerrariumEngine | null>(null);
+  const lastSampleCountRef = useRef(0);
 
   // Refs synced with UI state so animation loop stays completely allocation-free
   const layerRef = useRef(layer);
@@ -271,6 +298,9 @@ export default function App() {
     if (engineRef.current) {
       engineRef.current.activeFaunaBrush = faunaSpecies;
     }
+    if (sessionRef.current) {
+      sessionRef.current.b.activeFaunaBrush = faunaSpecies;
+    }
   }, [faunaSpecies]);
   useEffect(() => {
     showRainRef.current = showRain;
@@ -281,6 +311,9 @@ export default function App() {
   useEffect(() => {
     showLabelsRef.current = showLabels;
   }, [showLabels]);
+  useEffect(() => {
+    experimentViewRef.current = experimentView;
+  }, [experimentView]);
 
   const applyClampedCamera = useCallback((next: CameraState) => {
     const renderer = rendererRef.current;
@@ -350,7 +383,12 @@ export default function App() {
       const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
 
-      // Apply continuous brush drag
+      // The main engine can be swapped (adopting experiment world B), so
+      // always step/render through the ref, not the initial engine.
+      const mainEngine = engineRef.current ?? engine;
+      const session = sessionRef.current;
+
+      // Apply continuous brush drag (to the world under the pointer)
       if (isPointerDownRef.current && !isPanningRef.current && hoverGridRef.current) {
         brushTimerRef.current += rawDt;
         if (brushTimerRef.current >= 0.04) {
@@ -363,7 +401,7 @@ export default function App() {
             activeTool === 'litter' ||
             activeTool === 'excavate'
           ) {
-            engine.applyBrush(
+            (brushEngineRef.current ?? mainEngine).applyBrush(
               activeTool,
               hoverGridRef.current.x,
               hoverGridRef.current.y,
@@ -374,10 +412,13 @@ export default function App() {
         }
       }
 
-      engine.step(rawDt);
+      // Experiment mode steps both worlds in lockstep with the same rawDt;
+      // each engine's fixed-step cap prevents spiralling at 8x.
+      if (session) session.step(rawDt);
+      else mainEngine.step(rawDt);
 
       const { w, h } = stageSizeRef.current;
-      renderer.render(ctx, engine, w, h, {
+      const renderOpts = {
         layer: layerRef.current,
         showLabels: showLabelsRef.current,
         showRain: showRainRef.current,
@@ -385,15 +426,71 @@ export default function App() {
         hoverGrid: isPanningRef.current ? null : hoverGridRef.current,
         brushTool: toolRef.current,
         camera: cameraRef.current,
-      });
+      };
+      if (session && experimentViewRef.current === 'split') {
+        // Split view: render each world full-frame into a reused offscreen
+        // canvas (separate renderers keep separate soil-bitmap caches),
+        // then composite the left half of A and right half of B.
+        if (!rendererBRef.current) rendererBRef.current = new TerrariumRenderer();
+        if (!offscreenARef.current) offscreenARef.current = document.createElement('canvas');
+        if (!offscreenBRef.current) offscreenBRef.current = document.createElement('canvas');
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        for (const [off, eng, rend] of [
+          [offscreenARef.current, session.a, renderer],
+          [offscreenBRef.current, session.b, rendererBRef.current],
+        ] as const) {
+          if (off.width !== canvas.width || off.height !== canvas.height) {
+            off.width = canvas.width;
+            off.height = canvas.height;
+          }
+          const offCtx = off.getContext('2d');
+          if (offCtx) {
+            offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            rend.render(offCtx, eng, w, h, renderOpts);
+          }
+        }
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        const half = Math.floor(canvas.width / 2);
+        ctx.drawImage(offscreenARef.current, 0, 0, half, canvas.height, 0, 0, half, canvas.height);
+        ctx.drawImage(
+          offscreenBRef.current,
+          half,
+          0,
+          canvas.width - half,
+          canvas.height,
+          half,
+          0,
+          canvas.width - half,
+          canvas.height,
+        );
+        ctx.restore();
+      } else if (session && experimentViewRef.current === 'b') {
+        if (!rendererBRef.current) rendererBRef.current = new TerrariumRenderer();
+        rendererBRef.current.render(ctx, session.b, w, h, renderOpts);
+      } else {
+        renderer.render(ctx, mainEngine, w, h, renderOpts);
+      }
 
       metricsAccum += rawDt;
       if (metricsAccum >= 0.35) {
         metricsAccum = 0;
-        setMetrics(engine.computeMetrics());
-        setPerfMs(engine.getPerformanceStats().stepMs);
+        setMetrics(mainEngine.computeMetrics());
+        setPerfMs(
+          mainEngine.getPerformanceStats().stepMs +
+            (session ? session.b.getPerformanceStats().stepMs : 0),
+        );
+        if (session) {
+          setParamsB({ ...session.b.params });
+          setExperimentElapsed(session.elapsed);
+          if (session.samples.length !== lastSampleCountRef.current) {
+            lastSampleCountRef.current = session.samples.length;
+            setHistoryVersion((v) => v + 1);
+          }
+        }
         if (hoverGridRef.current && toolRef.current === 'inspect' && !isPanningRef.current) {
-          setProbe(engine.probeAt(hoverGridRef.current.x, hoverGridRef.current.y));
+          const probeEngine = brushEngineRef.current ?? mainEngine;
+          setProbe(probeEngine.probeAt(hoverGridRef.current.x, hoverGridRef.current.y));
         }
       }
 
@@ -431,13 +528,45 @@ export default function App() {
         if (engineRef.current) {
           engineRef.current.params[key] = value;
         }
+        // Playback speed is shared across experiment worlds; every other
+        // drawer slider edits world A (control) only.
+        if (key === 'timeScale' && sessionRef.current) {
+          sessionRef.current.setTimeScale(value as number);
+        }
         return next;
       });
     },
     [],
   );
 
+  // --- Experiment mode ---
+  const endExperiment = useCallback((adopt: boolean) => {
+    const session = sessionRef.current;
+    if (!session) return;
+    sessionRef.current = null;
+    brushEngineRef.current = null;
+    setExperimentActive(false);
+    setParamsB(null);
+    setExperimentElapsed(0);
+    lastSampleCountRef.current = 0;
+    // Force soil-bitmap rebuild: the main renderer may hold the other
+    // world's cached bitmap.
+    session.a.soilDirty = true;
+    session.b.soilDirty = true;
+    if (adopt) {
+      engineRef.current = session.b;
+      setSeed(session.b.seed);
+      setPreset(session.b.preset);
+      setParams({ ...session.b.params });
+      setMetrics(session.b.computeMetrics());
+      setWorldStatus('Adopted treatment world B as the main world.');
+    } else {
+      setMetrics(session.a.computeMetrics());
+    }
+  }, []);
+
   const handleSelectPreset = useCallback((id: PresetId) => {
+    if (sessionRef.current) endExperiment(false);
     setPreset(id);
     const engine = engineRef.current;
     if (engine) {
@@ -449,7 +578,7 @@ export default function App() {
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
-  }, [applyClampedCamera, seed]);
+  }, [applyClampedCamera, seed, endExperiment]);
 
   const handleToggleStartEmpty = useCallback(() => {
     setStartEmpty((prev) => {
@@ -464,6 +593,7 @@ export default function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    if (sessionRef.current) endExperiment(false);
     const engine = engineRef.current;
     if (engine) {
       engine.loadPreset(preset, seed);
@@ -471,14 +601,87 @@ export default function App() {
       setMetrics(engine.computeMetrics());
     }
     applyClampedCamera({ ...DEFAULT_CAMERA });
-  }, [preset, seed, applyClampedCamera]);
+  }, [preset, seed, applyClampedCamera, endExperiment]);
 
   const handleStepOnce = useCallback(() => {
+    const session = sessionRef.current;
+    if (session) {
+      session.stepOnce();
+      setMetrics(session.a.computeMetrics());
+      setExperimentElapsed(session.elapsed);
+      setHistoryVersion((v) => v + 1);
+      return;
+    }
     const engine = engineRef.current;
     if (engine) {
       engine.stepOnce();
       setMetrics(engine.computeMetrics());
     }
+  }, []);
+
+  const startExperiment = useCallback((keepTreatment: boolean) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const previousDiffs =
+      keepTreatment && sessionRef.current ? sessionRef.current.treatmentDiffs() : [];
+    const session = new ExperimentSession(engine);
+    sessionRef.current = session;
+    if (previousDiffs.length > 0) {
+      for (const diff of previousDiffs) session.setTreatment(diff.key, diff.b);
+    } else {
+      // A visible default treatment so divergence shows immediately;
+      // reset it in the panel for an identical-parameters control run.
+      const aRain = engine.params.rainfall;
+      session.setTreatment('rainfall', aRain >= 90 ? 20 : Math.min(100, aRain + 40));
+      setTreatmentKey('rainfall');
+    }
+    session.b.activeFaunaBrush = engine.activeFaunaBrush;
+    lastSampleCountRef.current = session.samples.length;
+    setExperimentActive(true);
+    setExperimentView('split');
+    setParamsB({ ...session.b.params });
+    setExperimentElapsed(0);
+    setHistoryVersion((v) => v + 1);
+    setWorldStatus(
+      `Experiment forked: A control vs B treatment (${treatmentSummary(session)}).`,
+    );
+  }, []);
+
+  const handleForkExperiment = useCallback(() => startExperiment(false), [startExperiment]);
+  const handleReforkExperiment = useCallback(() => startExperiment(true), [startExperiment]);
+
+  const handleTreatmentValue = useCallback((key: TreatmentParamKey, value: number) => {
+    const session = sessionRef.current;
+    if (!session) return;
+    session.setTreatment(key, value);
+    setParamsB({ ...session.b.params });
+  }, []);
+
+  const handleResetTreatment = useCallback(() => {
+    const session = sessionRef.current;
+    if (!session) return;
+    session.resetTreatment();
+    setParamsB({ ...session.b.params });
+    setWorldStatus('Treatment cleared: B parameters match A again.');
+  }, []);
+
+  const handleExportExperimentCsv = useCallback(() => {
+    const session = sessionRef.current;
+    if (!session) return;
+    const csv = experimentCsv(session.samples, {
+      preset: session.a.preset,
+      seed: session.a.seed,
+      forkTime: session.forkTime,
+      treatment: treatmentSummary(session),
+    });
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `rhizosphere-experiment-${session.a.seed}-${session.a.preset}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setWorldStatus(`Experiment history exported (${session.samples.length} samples, A + B).`);
   }, []);
 
   const syncFromEngine = useCallback(() => {
@@ -492,6 +695,7 @@ export default function App() {
 
   const handleApplySeed = useCallback(
     (rawSeed: string) => {
+      if (sessionRef.current) endExperiment(false);
       const nextSeed = normaliseSeed(rawSeed);
       setSeed(nextSeed);
       const engine = engineRef.current;
@@ -503,7 +707,7 @@ export default function App() {
       setWorldStatus(`World regenerated from seed “${nextSeed}”.`);
       applyClampedCamera({ ...DEFAULT_CAMERA });
     },
-    [preset, params, applyClampedCamera],
+    [preset, params, applyClampedCamera, endExperiment],
   );
 
   const handleRandomSeed = useCallback(() => {
@@ -530,6 +734,7 @@ export default function App() {
   }, [seed, preset, params]);
 
   const handleSaveWorld = useCallback(() => {
+    if (sessionRef.current) endExperiment(false);
     const engine = engineRef.current;
     if (!engine) return;
     try {
@@ -541,6 +746,7 @@ export default function App() {
   }, []);
 
   const handleLoadWorld = useCallback(() => {
+    if (sessionRef.current) endExperiment(false);
     const engine = engineRef.current;
     if (!engine) return;
     try {
@@ -556,9 +762,10 @@ export default function App() {
     } catch (error) {
       setWorldStatus(error instanceof Error ? `Load failed: ${error.message}` : 'Load failed: corrupt save.');
     }
-  }, [syncFromEngine, applyClampedCamera]);
+  }, [syncFromEngine, applyClampedCamera, endExperiment]);
 
   const handleExportWorld = useCallback(() => {
+    if (sessionRef.current) endExperiment(false);
     const engine = engineRef.current;
     if (!engine) return;
     const blob = new Blob([JSON.stringify(engine.serializeSnapshot())], { type: 'application/json' });
@@ -573,6 +780,7 @@ export default function App() {
 
   const handleImportWorld = useCallback(
     async (file: File) => {
+      if (sessionRef.current) endExperiment(false);
       const engine = engineRef.current;
       if (!engine) return;
       try {
@@ -598,6 +806,15 @@ export default function App() {
     return { gx: world.x, gy: world.y, lx, ly, w: rect.width, h: rect.height };
   }, []);
 
+  /** World under the pointer: B in B view, by half in split view, else A. */
+  const engineForPointer = useCallback((lx: number, stageWidth: number) => {
+    const session = sessionRef.current;
+    if (!session) return engineRef.current;
+    if (experimentViewRef.current === 'b') return session.b;
+    if (experimentViewRef.current === 'split' && lx >= stageWidth / 2) return session.b;
+    return session.a;
+  }, []);
+
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const coords = pointerToGrid(e.clientX, e.clientY);
@@ -619,6 +836,7 @@ export default function App() {
       }
 
       isPointerDownRef.current = true;
+      brushEngineRef.current = engineForPointer(coords.lx, coords.w);
       hoverGridRef.current = { x: coords.gx, y: coords.gy };
       panLastRef.current = { x: coords.lx, y: coords.ly };
 
@@ -626,17 +844,18 @@ export default function App() {
       if (e.button === 1 || e.button === 2 || toolRef.current === 'inspect') {
         isPanningRef.current = true;
         if (toolRef.current === 'inspect' && e.button === 0) {
-          setProbe(engine.probeAt(coords.gx, coords.gy));
+          setProbe((brushEngineRef.current ?? engine).probeAt(coords.gx, coords.gy));
           setProbePos({ x: coords.lx, y: coords.ly });
         }
         return;
       }
 
       isPanningRef.current = false;
-      engine.applyBrush(toolRef.current, coords.gx, coords.gy, speciesRef.current, true);
+      const target = brushEngineRef.current ?? engine;
+      target.applyBrush(toolRef.current, coords.gx, coords.gy, speciesRef.current, true);
       setMetrics(engine.computeMetrics());
     },
-    [pointerToGrid],
+    [pointerToGrid, engineForPointer],
   );
 
   const handlePointerMove = useCallback(
@@ -688,14 +907,17 @@ export default function App() {
       }
 
       hoverGridRef.current = { x: coords.gx, y: coords.gy };
+      if (!isPointerDownRef.current) {
+        brushEngineRef.current = engineForPointer(coords.lx, coords.w);
+      }
       setProbePos({ x: coords.lx, y: coords.ly });
       if (toolRef.current === 'inspect') {
-        setProbe(engine.probeAt(coords.gx, coords.gy));
+        setProbe((brushEngineRef.current ?? engine).probeAt(coords.gx, coords.gy));
       } else {
         setProbe(null);
       }
     },
-    [pointerToGrid, applyClampedCamera],
+    [pointerToGrid, applyClampedCamera, engineForPointer],
   );
 
   const handlePointerUp = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -841,6 +1063,30 @@ export default function App() {
         ))}
       </div>
 
+      {/* Experiment world labels + split divider */}
+      {experimentActive && experimentView === 'split' && (
+        <>
+          <div className="pointer-events-none fixed top-0 bottom-0 left-1/2 z-10 w-px bg-[#eceae2]/35" aria-hidden="true" />
+          <div className="pointer-events-none fixed top-24 left-3 z-20 rounded border border-[#52a675]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#95cf9f] backdrop-blur-sm md:top-14">
+            A · control
+          </div>
+          <div className={`pointer-events-none fixed top-24 right-3 z-20 rounded border border-[#e0a458]/60 bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] text-[#e0a458] backdrop-blur-sm md:top-14 ${drawerOpen ? 'lg:right-[340px]' : ''}`}>
+            B · treatment
+          </div>
+        </>
+      )}
+      {experimentActive && experimentView !== 'split' && (
+        <div
+          className={`pointer-events-none fixed top-24 left-3 z-20 rounded border bg-[#101412]/80 px-2 py-0.5 font-mono text-[10px] backdrop-blur-sm md:top-14 ${
+            experimentView === 'a'
+              ? 'border-[#52a675]/60 text-[#95cf9f]'
+              : 'border-[#e0a458]/60 text-[#e0a458]'
+          }`}
+        >
+          {experimentView === 'a' ? 'A · control' : 'B · treatment'}
+        </div>
+      )}
+
       {/* Bottom-left View Layer Switcher */}
       <div className="pointer-events-auto fixed bottom-3 left-3 z-20 flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-md border border-[#2a332c]/90 bg-[#101412]/80 p-0.5 backdrop-blur-md">
         {LAYERS.map((l) => {
@@ -942,6 +1188,26 @@ export default function App() {
         worldStatus={worldStatus}
         perfMs={perfMs}
         metrics={metrics}
+        experimentSection={
+          <ExperimentPanel
+            active={experimentActive}
+            view={experimentView}
+            onViewChange={setExperimentView}
+            onFork={handleForkExperiment}
+            onRefork={handleReforkExperiment}
+            onExit={endExperiment}
+            paramsA={params}
+            paramsB={paramsB}
+            treatmentKey={treatmentKey}
+            onTreatmentKeyChange={setTreatmentKey}
+            onTreatmentValueChange={handleTreatmentValue}
+            onResetTreatment={handleResetTreatment}
+            samples={sessionRef.current?.samples ?? []}
+            historyVersion={historyVersion}
+            elapsed={experimentElapsed}
+            onExportCsv={handleExportExperimentCsv}
+          />
+        }
       />
 
       {/* Quiet Crosshair Soil Probe Tooltip */}

@@ -60,16 +60,20 @@ test('same seed + preset + fixed steps produces the same world', () => {
   assert.deepEqual(a.computeMetrics(), b.computeMetrics());
 });
 
-test('golden trajectory fingerprints are unchanged by optimisation work', () => {
-  // Captured at commit 3d45c8f (tranche 2) before the performance pass.
-  // Any change here means simulation outcomes moved, not just speed:
-  // update only alongside an intentional behaviour change.
+test('golden trajectory fingerprints match the calibrated model', () => {
+  // Deliberately updated for tranche 4 (mycelium transport economy;
+  // previously 3cda0c31 / 8ddbf0a1 from rainfall-bites + seedling
+  // succession): genet reserve/maintenance/growth costs, saprotrophic
+  // capture, paid source-sink trade, territorial competition and
+  // size-scaled plant nutrient demand intentionally change trajectories.
+  // Any further change here means simulation outcomes moved, not just
+  // speed: update only alongside an intentional behaviour change.
   const basin = new TerrariumEngine('basin', 'determinism-check');
   basin.advanceFixedSteps(600);
-  assert.equal(fingerprint(basin), '1bd25366');
+  assert.equal(fingerprint(basin), 'f8d59198');
   const oldgrowth = new TerrariumEngine('oldgrowth', 'determinism-check');
   oldgrowth.advanceFixedSteps(600);
-  assert.equal(fingerprint(oldgrowth), '8b929ae9');
+  assert.equal(fingerprint(oldgrowth), '42024127');
 });
 
 test('different seeds diverge', () => {
@@ -416,7 +420,9 @@ test('worms are smaller and more plentiful; trees grow larger for longer', () =>
   assert.ok(oak && pine && willow);
   assert.ok(oak.maxNodes > 78 && pine.maxNodes > 68 && willow.maxNodes > 76, 'tree node budgets raised');
   const oakNodesBefore = oak.nodes.length;
-  oldgrowth.advanceFixedSteps(3600);
+  assert.ok(oak.maturity < 0.22, 'oak starts as a seedling');
+  // From a seedling start the oak needs a few minutes to pass the old cap.
+  oldgrowth.advanceFixedSteps(18000);
   const oakAfter = oldgrowth.plants.find((p) => p.id === oak.id);
   assert.ok(oakAfter, 'oak survives a benign run');
   assert.ok(oakAfter.nodes.length > oakNodesBefore, 'oak keeps growing');
@@ -531,4 +537,85 @@ test('floodplain forest persists over a long run', () => {
   for (const resource of ['water', 'carbon', 'nutrients', 'biomass'] as const) {
     assert.ok(metrics.budgets[resource].closureRelative < 0.001, `${resource} closure`);
   }
+});
+
+test('all preset flora start as seedlings and grow into succession', () => {
+  for (const preset of PRESETS) {
+    const engine = new TerrariumEngine(preset.id, 'seedling-check');
+    for (const plant of engine.plants) {
+      assert.ok(
+        plant.stage === 'Seed' || plant.stage === 'Seedling',
+        `${preset.id} ${plant.species} starts as ${plant.stage}, not a seedling`,
+      );
+      assert.ok(plant.maturity < 0.22, `${preset.id} ${plant.species} maturity ${plant.maturity}`);
+      assert.ok(plant.age < 30, `${preset.id} ${plant.species} age ${plant.age}`);
+    }
+    if (preset.id === 'floodplain') {
+      const trees = engine.plants.filter((p) =>
+        ['oak', 'birch', 'pine', 'willow', 'aspen'].includes(p.species),
+      );
+      assert.ok(trees.length >= 10, 'floodplain still starts with every tree type');
+      assert.ok(trees.every((p) => p.maturity < 0.22), 'floodplain trees start as seedlings');
+    }
+  }
+  // Seedlings develop: basin biomass and tree maturity rise substantially.
+  const basin = new TerrariumEngine('basin', 'seedling-check');
+  const initialBiomass = basin.computeMetrics().totalBiomass;
+  basin.advanceFixedSteps(18000); // 300 sim-seconds
+  const grown = basin.computeMetrics();
+  assert.ok(grown.totalBiomass > initialBiomass * 2.5, 'seedling forest grows');
+  const trees = basin.plants.filter((p) =>
+    ['oak', 'birch', 'pine', 'willow', 'aspen'].includes(p.species),
+  );
+  assert.ok(trees.length >= 6, 'trees persist through succession');
+  assert.ok(
+    trees.reduce((sum, p) => sum + p.maturity, 0) / trees.length > 0.6,
+    'trees mature from seedlings',
+  );
+});
+
+test('rainfall is an ecological lever through root-zone moisture', () => {
+  // Terrace has no pond to buffer it, so the gradient is clearest there;
+  // basin shows the same direction in health/drought stress.
+  const run = (preset: 'terrace' | 'basin', rainfall: number) => {
+    const engine = new TerrariumEngine(preset, 'rainfall-lever');
+    engine.params.rainfall = rainfall;
+    engine.advanceFixedSteps(18000); // 300 sim-seconds
+    const metrics = engine.computeMetrics();
+    const droughtStress =
+      engine.plants.reduce((sum, p) => sum + p.stressWater, 0) / Math.max(1, engine.plants.length);
+    return { metrics, droughtStress };
+  };
+  const dry = run('terrace', 0);
+  const wet = run('terrace', 44);
+  assert.ok(
+    dry.metrics.totalBiomass < wet.metrics.totalBiomass * 0.9,
+    `zero-rain terrace biomass ${dry.metrics.totalBiomass} vs default ${wet.metrics.totalBiomass}`,
+  );
+  assert.ok(dry.metrics.avgPlantHealth < wet.metrics.avgPlantHealth, 'zero rain lowers health');
+  assert.ok(dry.droughtStress > wet.droughtStress, 'zero rain raises drought stress');
+  assert.ok(dry.metrics.avgMoisture <= wet.metrics.avgMoisture, 'zero rain dries the soil');
+
+  const basinDry = run('basin', 0);
+  const basinWet = run('basin', 44);
+  assert.ok(basinDry.droughtStress > basinWet.droughtStress, 'basin drought stress responds to rain');
+  assert.ok(
+    basinDry.metrics.surfaceWaterVol < basinWet.metrics.surfaceWaterVol,
+    'basin pond shrinks without rain',
+  );
+});
+
+test('waterlogging stresses saturation-intolerant species, not aquatics', () => {
+  const engine = new TerrariumEngine('floodplain', 'waterlogging-check');
+  engine.advanceFixedSteps(3600); // 60 sim-seconds, one full flood cycle
+  const pine = engine.plants.find((p) => p.species === 'pine');
+  const reed = engine.plants.find((p) => p.species === 'reed');
+  assert.ok(pine && reed);
+  assert.ok(
+    pine.stressExposure.waterlogging > reed.stressExposure.waterlogging,
+    'pine accumulates waterlogging exposure in the floodplain; reed does not',
+  );
+  const metrics = engine.computeMetrics();
+  assert.ok(metrics.treeCount >= 10, 'floodplain trees tolerate the flood cycle');
+  assert.ok(metrics.avgPlantHealth > 0.8, 'floodplain forest stays healthy');
 });

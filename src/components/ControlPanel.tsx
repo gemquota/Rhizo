@@ -26,6 +26,7 @@ import {
   SimMetrics,
   SimParams,
 } from '../simulation/types';
+import { SLIDER_GROUPS } from './paramDefs';
 
 interface ControlPanelProps {
   open: boolean;
@@ -58,6 +59,8 @@ interface ControlPanelProps {
   worldStatus: string;
   perfMs: number;
   metrics: SimMetrics;
+  /** Experiment-mode section, rendered between World and Field Tools. */
+  experimentSection?: React.ReactNode;
 }
 
 const TOOLS: Array<{ id: BrushTool; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -76,85 +79,6 @@ const FLORA_CATEGORIES: FloraCategory[] = ['Trees', 'Understory', 'Aquatic', 'Gr
 const FAUNA_CATEGORIES: FaunaCategory[] = ['Soil', 'Bugs', 'Mammals', 'Predators'];
 
 const SPEEDS = [1, 3, 8];
-
-type ParamKey = Exclude<keyof SimParams, 'timeScale'>;
-
-interface SliderDef {
-  key: ParamKey;
-  label: string;
-  min: number;
-  max: number;
-  format: (v: number) => string;
-}
-
-interface AccordionGroup {
-  id: string;
-  title: string;
-  sliders: SliderDef[];
-}
-
-const SLIDER_GROUPS: AccordionGroup[] = [
-  {
-    id: 'atmosphere',
-    title: 'Atmosphere & Weather',
-    sliders: [
-      { key: 'rainfall', label: 'Rainfall', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'raindropSize', label: 'Raindrop size', min: 0, max: 100, format: (v) => `${(1.2 + v * 0.032).toFixed(1)} mm` },
-      { key: 'cloudCover', label: 'Cloud cover', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'wind', label: 'Wind', min: -100, max: 100, format: (v) => `${(v / 10).toFixed(1)} m/s` },
-      { key: 'temperature', label: 'Temperature', min: 0, max: 100, format: (v) => `${Math.round(2 + (v / 100) * 34)} °C` },
-      { key: 'evaporation', label: 'Evaporation', min: 0, max: 100, format: (v) => `${v}%` },
-    ],
-  },
-  {
-    id: 'geology',
-    title: 'Geology & Hydrology',
-    sliders: [
-      { key: 'sedimentFlux', label: 'Sediment flux', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'erosionStrength', label: 'Erosion strength', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'infiltrationRate', label: 'Infiltration rate', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'drainageRate', label: 'Drainage rate', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'compactionRate', label: 'Compaction', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'angleOfRepose', label: 'Angle of repose', min: 0, max: 100, format: (v) => `${Math.round(20 + v * 0.35)}°` },
-    ],
-  },
-  {
-    id: 'chemistry',
-    title: 'Chemistry & Substrate',
-    sliders: [
-      { key: 'humusDecay', label: 'Humus decay', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'mineralWeathering', label: 'Mineral weathering', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'nutrientLeaching', label: 'Nutrient leaching', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'targetPh', label: 'Target pH', min: 40, max: 85, format: (v) => (v / 10).toFixed(1) },
-      { key: 'oxygenation', label: 'Oxygenation', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'rootStabilization', label: 'Root stabilization', min: 0, max: 100, format: (v) => `${v}%` },
-    ],
-  },
-  {
-    id: 'mycology',
-    title: 'Mycology & Fauna',
-    sliders: [
-      { key: 'myceliumActivity', label: 'Mycelium activity', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'anastomosisRate', label: 'Hyphal fusion', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'decompositionRate', label: 'Decomposition', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'fruitingRate', label: 'Fruiting rate', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'wormActivity', label: 'Earthworm activity', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'pollinatorDensity', label: 'Pollinator density', min: 0, max: 100, format: (v) => `${v}%` },
-    ],
-  },
-  {
-    id: 'botany',
-    title: 'Botany & Growth',
-    sliders: [
-      { key: 'sunlight', label: 'Sunlight', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'growthRate', label: 'Growth rate', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'branchingBias', label: 'Branching bias', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'phototropism', label: 'Phototropism', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'seedDispersal', label: 'Seed dispersal', min: 0, max: 100, format: (v) => `${v}%` },
-      { key: 'litterShedding', label: 'Litter shedding', min: 0, max: 100, format: (v) => `${v}%` },
-    ],
-  },
-];
 
 interface SliderRowProps {
   label: string;
@@ -216,6 +140,7 @@ export function ControlPanel({
   worldStatus,
   perfMs,
   metrics,
+  experimentSection,
 }: ControlPanelProps) {
   const [seedDraft, setSeedDraft] = useState(seed);
   useEffect(() => setSeedDraft(seed), [seed]);
@@ -398,6 +323,8 @@ export function ControlPanel({
             Save/Export store the full world state.
           </p>
         </section>
+
+        {experimentSection}
 
         {/* Field Tools */}
         <section className="border-b border-[#242b26]/80 px-4 py-3">
@@ -701,10 +628,52 @@ export function ControlPanel({
             </div>
             <p className="mt-1.5 text-[10px] leading-relaxed text-[#727c73]">
               Storage · cumulative in/out · closure error. Plant deaths {metrics.plantDeaths} (
-              {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.starvation}{' '}
-              starvation · {metrics.plantDeathsByCause.senescence} senescence).
+              {metrics.plantDeathsByCause.drought} drought · {metrics.plantDeathsByCause.waterlogging}{' '}
+              waterlogging · {metrics.plantDeathsByCause.starvation} starvation ·{' '}
+              {metrics.plantDeathsByCause.senescence} senescence).
             </p>
           </div>
+
+          {metrics.genets.length > 0 && (
+            <div className="border-t border-[#202622]/70 pt-2">
+              <div className="mb-1 flex items-baseline justify-between">
+                <h3 className="text-[11px] font-medium text-[#9aa39a]">Fungal genets</h3>
+                <span className="font-mono text-[10px] tabular-nums text-[#7f897f]">
+                  biomass {metrics.fungalBiomass.toFixed(1)} · reserve {metrics.fungalReserve.toFixed(1)} C
+                </span>
+              </div>
+              <div className="space-y-1 text-[11px]">
+                {metrics.genets.slice(0, 6).map((genet) => (
+                  <div
+                    key={genet.id}
+                    className="flex items-baseline justify-between gap-2 border-b border-[#1f2621] pb-1"
+                    title={`Saprotrophy ${genet.saprotrophy.toFixed(2)} · trade efficiency ${genet.tradeEfficiency.toFixed(2)} · moisture optimum ${Math.round(genet.moistureOptimum * 100)}% · aggressiveness ${genet.aggressiveness.toFixed(2)}`}
+                  >
+                    <span className="flex items-center gap-1.5 text-[#8e978e]">
+                      <span
+                        className="inline-block h-2 w-2 rounded-full"
+                        style={{ backgroundColor: `hsl(${genet.hue}, 52%, 70%)` }}
+                      />
+                      #{genet.id} · {genet.nodeCount} hyphae
+                    </span>
+                    <span className="font-mono tabular-nums text-[#e6d7ae]">
+                      {genet.linkedPlants} plants · {genet.dockedLinks} links
+                    </span>
+                    <span className="font-mono tabular-nums text-[#7c857c]">
+                      C {genet.carbonReceived.toFixed(1)}→ · N {genet.nutrientsDelivered.toFixed(1)}←
+                      {genet.starvation > 0.25 ? ' · starving' : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[10px] leading-relaxed text-[#727c73]">
+                Plants pay carbon (C→) for nutrients/water delivered (N←); seedlings get a nurse
+                discount and carbon subsidy. Reserve {metrics.fungalReserve.toFixed(2)} C · nutrient
+                pool {metrics.fungalNutrientPool.toFixed(2)} · water pool{' '}
+                {metrics.fungalWaterPool.toFixed(2)}.
+              </p>
+            </div>
+          )}
 
           <p className="pt-0.5 text-[11px] leading-relaxed text-[#7c857c]">
             {metrics.treeCount} trees · {metrics.aquaticCount} aquatic · {metrics.groundCount} ground ·{' '}

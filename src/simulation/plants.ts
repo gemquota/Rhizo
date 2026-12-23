@@ -1,0 +1,1577 @@
+/**
+ * Plant spawning, colonisation, growth, mortality and morphology.
+ *
+ * Extracted from engine.ts in tranche 5 (performance/architecture).
+ * Functions take the engine as their first argument (the fauna.ts
+ * pattern); TerrariumEngine keeps thin delegating methods with the
+ * original names/visibility. No behaviour change: bodies are the
+ * original method bodies with `this.` rewritten to `engine.`.
+ */
+import type { TerrariumEngine } from './engine';
+import { clamp, lerp, MAX_PLANTS, MAX_SPLASH, MUSHROOM_CARBON, TREE_SPECIES, TREE_SPECIES_SET, CLONAL_SPECIES_SET, SPECIES_TRAITS, computeGrowthStage } from './constants';
+import { Material, PlantSpecies, Season, PlantNode, RootNode, Plant, DeathCause } from './types';
+import { SCALE, plantScaleFor } from './scale';
+
+// ---------------- 14-SPECIES PROCEDURAL FLORA ----------------
+
+export function spawnPlant(engine: TerrariumEngine, x: number, species: PlantSpecies, initialGrowth = 0, customScale?: number, source: 'external' | 'clone' = 'external'): Plant | null {
+  if (engine.plants.length >= MAX_PLANTS) return null;
+  const gx = clamp(Math.floor(x), 4, engine.width - 5);
+  const sy = engine.surfaceY[gx];
+  if (sy >= engine.height - 6 || sy < Math.floor(engine.height * 0.2)) return null;
+
+  const scale = (customScale ?? (0.78 + engine.rng.plants.next() * 0.52)) * plantScaleFor(species);
+  const foliageHue =
+    species === 'pine'
+      ? 136 + engine.rng.plants.next() * 14
+      : species === 'birch'
+        ? 94 + engine.rng.plants.next() * 16
+        : species === 'willow'
+          ? 98 + engine.rng.plants.next() * 16
+          : species === 'anubias'
+            ? 138 + engine.rng.plants.next() * 14
+            : species === 'lily'
+              ? 118 + engine.rng.plants.next() * 14
+              : species === 'reed'
+                ? 82 + engine.rng.plants.next() * 16
+                : species === 'grass'
+                  ? 96 + engine.rng.plants.next() * 20
+                  : species === 'moss'
+                    ? 104 + engine.rng.plants.next() * 18
+                    : species === 'shrub'
+                      ? 122 + engine.rng.plants.next() * 16
+                      : 108 + engine.rng.plants.next() * 20;
+
+  const flowerPalette = species === 'lily' ? [338, 48, 355, 290] : [345, 28, 48, 272, 198, 12];
+  const flowerHue = flowerPalette[Math.floor(engine.rng.plants.next() * flowerPalette.length)];
+
+  const maxNodes =
+    species === 'oak'
+      ? 138
+      : species === 'pine'
+        ? 118
+        : species === 'birch' || species === 'aspen'
+          ? 108
+          : species === 'willow'
+            ? 132
+            : species === 'shrub'
+              ? 36
+              : species === 'bush'
+                ? 34
+                : species === 'vine'
+                  ? 34
+                  : species === 'agave'
+                    ? 18
+                    : species === 'grass'
+                      ? 20
+                      : species === 'fern'
+                        ? 14
+                        : species === 'anubias'
+                          ? 14
+                          : species === 'lily'
+                            ? 8
+                            : species === 'reed'
+                              ? 14
+                              : species === 'wildflower'
+                                ? 14
+                                : 26;
+
+  // Vines try to latch onto nearby tree trunks!
+  let climbTreeId: number | undefined;
+  if (species === 'vine') {
+    let bestDist = 18;
+    for (const other of engine.plants) {
+      if (TREE_SPECIES_SET.has(other.species)) {
+        const d = Math.abs(other.baseX - gx);
+        if (d < bestDist) {
+          bestDist = d;
+          climbTreeId = other.id;
+        }
+      }
+    }
+  }
+
+  const plant: Plant = {
+    id: engine.nextPlantId++,
+    species,
+    stage: initialGrowth > 0.5 ? 'Mature' : initialGrowth > 0.2 ? 'Vegetative' : 'Seedling',
+    baseX: gx + 0.5,
+    baseY: sy,
+    scale,
+    age: 0,
+    health: 0.92,
+    energy: 0.55,
+    waterBuffer: 0.65,
+    nutrientBuffer: 0.6,
+    biomass: 0,
+    nutrientStore: 0,
+    lifespan: SPECIES_TRAITS[species].lifespan * (0.85 + engine.rng.plants.next() * 0.3),
+    stress: 0,
+    stressWater: 0,
+    stressWaterlogging: 0,
+    stressNutrient: 0,
+    stressLight: 0,
+    stressAge: 0,
+    stressExposure: { drought: 0, waterlogging: 0, starvation: 0, senescence: 0 },
+    mycorrhizalLinks: 0,
+    nutrientTarget: 0.75,
+    fungalSupport: 0,
+    fungalCarbonPaid: 0,
+    fungalCarbonReceived: 0,
+    fungalNutrientsReceived: 0,
+    fungalWaterReceived: 0,
+    maturity: 0,
+    maxNodes,
+    foliageHue,
+    flowerHue,
+    swayOffset: engine.rng.plants.next() * Math.PI * 2,
+    litterTimer: 7 + engine.rng.plants.next() * 10,
+    cloneTimer: 16 + engine.rng.plants.next() * 18,
+    colonyId: CLONAL_SPECIES_SET.has(species) ? engine.nextColonyId++ : undefined,
+    climbTreeId,
+    nodes: [],
+    roots: [],
+    nextNodeId: 1,
+    nextRootId: 1,
+  };
+
+  const isTree = TREE_SPECIES_SET.has(species);
+  const initLen =
+    species === 'pine'
+      ? 8.5 * scale
+      : species === 'birch' || species === 'aspen'
+        ? 7.8 * scale
+        : species === 'oak'
+          ? 6.4 * scale
+          : species === 'willow'
+            ? 6.8 * scale
+            : species === 'anubias'
+              ? 1.5
+              : species === 'lily'
+                ? 1.0
+                : 2.8 * scale;
+
+  const baseAngle = -Math.PI * 0.5 + (engine.rng.plants.next() - 0.5) * (isTree ? 0.14 : 0.3);
+  plant.nodes.push({
+    id: plant.nextNodeId++,
+    x: plant.baseX,
+    y: plant.baseY,
+    parentId: null,
+    depth: 0,
+    angle: baseAngle,
+    length: 1.2,
+    targetLength: initLen,
+    thickness: species === 'oak' ? 3.8 * scale : species === 'birch' ? 2.1 * scale : isTree ? 2.8 * scale : 0.85,
+    age: 0,
+    isTip: true,
+    isLeader: true,
+    kind: species === 'fern' ? 'frond' : species === 'moss' ? 'mossStalk' : species === 'grass' ? 'grassBlade' : species === 'vine' ? 'vineSeg' : species === 'anubias' ? 'anubiasLeaf' : 'stem',
+    hasLeaf: species === 'wildflower' || species === 'anubias',
+    leafSide: 1,
+    leafSize: species === 'anubias' ? 5.2 * scale : 2.2 * scale,
+    leafGrowth: 0.2,
+    leafAngle: baseAngle - 0.5,
+    leafPhase: engine.rng.plants.next() * Math.PI * 2,
+    hasFlower: false,
+    flowerGrowth: 0,
+    flowerHue,
+    flowerPetals: species === 'lily' ? 9 : 6,
+    senescence: 0,
+    seedDropped: false,
+    depthFactor: 0,
+  });
+
+  plant.roots.push({
+    id: plant.nextRootId++,
+    x: plant.baseX,
+    y: plant.baseY + 1.0,
+    parentId: null,
+    depth: 0,
+    angle: Math.PI * 0.5 + (engine.rng.plants.next() - 0.5) * 0.22,
+    thickness: (isTree ? 2.1 : 0.9) * SCALE.root,
+    isTip: true,
+    age: 0,
+    mycorrhizal: false,
+  });
+
+  engine.plants.push(plant);
+
+  if (initialGrowth > 0) {
+    // Trees get more fast-init steps so preset canopies start substantial
+    // despite their much larger node budgets; they then keep growing for
+    // a long time in the live simulation.
+    const steps = Math.round(initialGrowth * (isTree ? 84 : 46));
+    for (let s = 0; s < steps; s++) {
+      advancePlant(engine, plant, 0.44, true);
+    }
+    if (initialGrowth <= 0.06) {
+      // Seedling start: cap shoot/root size so fast-init branching
+      // cannot push small-node-budget species (lily, fern, moss) past
+      // seedling stage. Keeping the earliest nodes preserves parent
+      // references; the plant then grows from here in live simulation.
+      const nodeCap = Math.max(1, Math.floor(plant.maxNodes * 0.18));
+      if (plant.nodes.length > nodeCap) plant.nodes.length = nodeCap;
+      if (plant.roots.length > 4) plant.roots.length = 4;
+      for (const n of plant.nodes) n.isTip = n.id === plant.nodes[plant.nodes.length - 1].id;
+      for (const r of plant.roots) r.isTip = r.id === plant.roots[plant.roots.length - 1].id;
+    }
+  }
+  plant.maturity = clamp(plant.nodes.length / plant.maxNodes, 0, 1);
+  plant.stage = computeGrowthStage(species, plant.maturity, plant.age);
+  // Age and biomass consistent with how grown the plant starts. A
+  // seedling is a small carbon/nutrient reserve.
+  plant.age = Math.max(plant.age, initialGrowth * plant.lifespan * 0.04);
+  const biomassFrac = 0.03 + 0.97 * Math.pow(Math.max(plant.maturity, initialGrowth * 0.72), 1.15);
+  const individual = scale / plantScaleFor(species);
+  plant.biomass = SPECIES_TRAITS[species].biomass * individual * individual * biomassFrac;
+  plant.nutrientStore = plant.biomass * 0.035;
+  if (engine.ledgerActive && source === 'external') {
+    // Runtime planting/germination imports the plant's initial stocks.
+    // Clonal pups are re-accounted as a parent transfer by the caller.
+    engine.recordFlux('carbon', 'plantingInput', plant.biomass, 'in');
+    engine.recordFlux('biomass', 'plantingInput', plant.biomass, 'in');
+    engine.recordFlux('nutrients', 'plantingInput', plant.nutrientBuffer + plant.nutrientStore, 'in');
+    engine.recordFlux('water', 'plantingInput', plant.waterBuffer, 'in');
+  }
+  return plant;
+}
+
+export function tryNaturalColonization(engine: TerrariumEngine): void {
+  if (engine.plants.length >= MAX_PLANTS - 14) return;
+  if (engine.rng.plants.next() > 0.2 + (engine.params.seedDispersal / 100) * 0.8) return;
+  const x = 10 + Math.floor(engine.rng.plants.next() * (engine.width - 20));
+  const sy = engine.surfaceY[x];
+  if (sy >= engine.height - 6) return;
+  const sw = engine.surfaceWater[x];
+
+  if (sw > 3.5) {
+    tryGerminate(engine, x, engine.rng.plants.next() < 0.55 ? 'anubias' : 'lily');
+    return;
+  }
+  if (sw > 0.5) {
+    tryGerminate(engine, x, 'reed');
+    return;
+  }
+  const idx = engine.idx(x, sy);
+  // Germination is moisture-gated: dry surface soil rarely establishes,
+  // wet soil usually does. This is one path by which rainfall regime
+  // changes community composition, not just adult stress.
+  const org = engine.organic[idx];
+  const pioneer = org < 0.16;
+  if (engine.moisture[idx] < (pioneer ? 0.24 : 0.3)) return;
+  if (
+    engine.rng.plants.next() >
+    clamp((engine.moisture[idx] - 0.24) / 0.32, pioneer ? 0.55 : 0.3, 1)
+  ) {
+    return;
+  }
+  const species: PlantSpecies =
+    org < 0.16
+      ? 'moss'
+      : org < 0.34
+        ? engine.rng.plants.next() < 0.55
+          ? 'grass'
+          : 'wildflower'
+        : engine.rng.plants.next() < 0.18
+          ? TREE_SPECIES[Math.floor(engine.rng.plants.next() * TREE_SPECIES.length)]
+          : engine.rng.plants.next() < 0.35
+            ? 'fern'
+            : engine.rng.plants.next() < 0.52
+              ? 'shrub'
+              : engine.rng.plants.next() < 0.72
+                ? 'grass'
+                : 'wildflower';
+  tryGerminate(engine, x, species);
+}
+
+export function tryGerminate(engine: TerrariumEngine, x: number, species: PlantSpecies): void {
+  if (engine.plants.length >= MAX_PLANTS) return;
+  const minSpace = TREE_SPECIES_SET.has(species) ? 30 : species === 'shrub' || species === 'bush' ? 14 : 7;
+  for (const p of engine.plants) {
+    if (p.species === species && Math.abs(p.baseX - x) < minSpace) return;
+    if (TREE_SPECIES_SET.has(species) && TREE_SPECIES_SET.has(p.species) && Math.abs(p.baseX - x) < 27) return;
+  }
+  spawnPlant(engine, x, species, 0.04);
+}
+
+export function updatePlants(engine: TerrariumEngine, dt: number): void {
+  // Canopy shade: larger, more mature neighbours shade smaller plants.
+  // O(n^2) with n <= 110 every plant tick is cheap and gives understory
+  // light stress / tree competition without a full light field.
+  // Same stable baseX order, scores and accumulation order as the
+  // allocating version this replaces; only the storage is reused.
+  // Sorting indices with an index tie-break reproduces the stable
+  // sort of the plant array exactly.
+  const plants = engine.plants;
+  const n = plants.length;
+  const order = engine.shadeOrder;
+  const scores = engine.shadeScores;
+  const shadeByPlant = engine.shadeByPlant;
+  for (let i = 0; i < n; i++) order[i] = i;
+  // Insertion sort: n <= 110 and baseX order changes little per tick.
+  for (let i = 1; i < n; i++) {
+    const v = order[i];
+    const vx = plants[v].baseX;
+    let j = i - 1;
+    while (j >= 0 && (plants[order[j]].baseX > vx || (plants[order[j]].baseX === vx && order[j] > v))) {
+      order[j + 1] = order[j];
+      j--;
+    }
+    order[j + 1] = v;
+  }
+  for (let idx = 0; idx < n; idx++) {
+    const p = plants[order[idx]];
+    scores[idx] = Math.sqrt(Math.max(0.01, p.biomass)) * (0.35 + p.maturity);
+  }
+  for (let idx = 0; idx < n; idx++) {
+    const p = plants[order[idx]];
+    const ownScore = scores[idx];
+    let total = 0;
+    for (let j = idx - 1; j >= 0 && p.baseX - plants[order[j]].baseX <= 30; j--) {
+      if (scores[j] > ownScore * 1.25) {
+        total += (1 - (p.baseX - plants[order[j]].baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
+      }
+    }
+    for (let j = idx + 1; j < n && plants[order[j]].baseX - p.baseX <= 30; j++) {
+      if (scores[j] > ownScore * 1.25) {
+        total += (1 - (plants[order[j]].baseX - p.baseX) / 30) * Math.min(0.42, (scores[j] - ownScore) / 14);
+      }
+    }
+    shadeByPlant[order[idx]] = clamp(total, 0, 0.78);
+  }
+  const dead = engine.deadPlantScratch;
+  dead.length = 0;
+  // Index loop with live length, matching for..of over an array that
+  // advancePlant may append clonal daughters to. Appended plants have
+  // no shade entry this tick (shade 0, as the old Map lookup gave).
+  for (let i = 0; i < plants.length; i++) {
+    const p = plants[i];
+    advancePlant(engine, p, dt, false, i < n ? shadeByPlant[i] : 0);
+    if (p.health <= 0.02 || p.age > p.lifespan * 1.3) dead.push(p);
+  }
+  for (const p of dead) killPlant(engine, p);
+  if (dead.length > 0) {
+    const deadIds = new Set(dead.map((p) => p.id));
+    engine.plants = engine.plants.filter((p) => !deadIds.has(p.id));
+    engine.soilDirty = true;
+  }
+}
+
+/**
+ * Remove a dead plant, returning its stocks to the soil: root carbon into
+ * the cells its roots occupied, shoot carbon as surface litter/organic
+ * matter around the base, tissue nutrients to the root zone, and stored
+ * water to soil moisture. References from hyphae, pollinators, bracket
+ * fungi, vines and clonal daughters are cleared so nothing dangles.
+ */
+export function killPlant(engine: TerrariumEngine, p: Plant): void {
+  const exposure = p.stressExposure;
+  const cause: DeathCause =
+    p.age > p.lifespan * 0.92 &&
+    exposure.senescence >=
+      Math.max(exposure.drought, exposure.waterlogging, exposure.starvation) * 0.6
+      ? 'senescence'
+      : exposure.waterlogging >= Math.max(exposure.drought, exposure.starvation)
+        ? 'waterlogging'
+        : exposure.drought >= exposure.starvation
+          ? 'drought'
+          : 'starvation';
+  engine.ledger.plantDeathsByCause[cause]++;
+
+  const distribute = (
+    field: Float32Array,
+    cells: number[],
+    amount: number,
+  ): number => {
+    // Returns the amount that could not be placed (field caps full).
+    let remaining = amount;
+    const unique = [...new Set(cells)];
+    for (let pass = 0; pass < 4 && remaining > 1e-9 && unique.length > 0; pass++) {
+      const share = remaining / unique.length;
+      for (const ci of unique) {
+        if (remaining <= 1e-9) break;
+        const overflow = engine.addToField(field, ci, Math.min(share, remaining));
+        remaining -= Math.min(share, remaining) - overflow;
+      }
+    }
+    return remaining;
+  };
+
+  const rootCells = p.roots.map((r) =>
+    engine.idx(clamp(Math.floor(r.x), 0, engine.width - 1), clamp(Math.floor(r.y), 0, engine.height - 1)),
+  );
+  const gx = clamp(Math.floor(p.baseX), 0, engine.width - 1);
+  const radius = TREE_SPECIES_SET.has(p.species) ? 15 : 8;
+  const surfaceCells: number[] = [];
+  for (let x = Math.max(0, gx - radius); x <= Math.min(engine.width - 1, gx + radius); x++) {
+    for (let dy = 0; dy < 4; dy++) {
+      const y = engine.surfaceY[x] + dy;
+      if (y < engine.height && engine.material[engine.idx(x, y)] !== Material.Air && engine.material[engine.idx(x, y)] !== Material.Bedrock) {
+        surfaceCells.push(engine.idx(x, y));
+      }
+    }
+  }
+
+  const rootCarbon = p.biomass * 0.38;
+  const shootCarbon = p.biomass - rootCarbon;
+  let carbonOverflow = distribute(engine.organic, rootCells.length ? rootCells : surfaceCells, rootCarbon);
+  carbonOverflow += distribute(engine.organic, surfaceCells.length ? surfaceCells : rootCells, shootCarbon);
+  const carbonReturned = p.biomass - carbonOverflow;
+  engine.recordFlux('biomass', 'deathReturn', p.biomass, 'out');
+  engine.recordFlux('carbon', 'deathReturn', carbonReturned, 'internal');
+  if (carbonOverflow > 0) engine.recordFlux('carbon', 'clampOverflow', carbonOverflow, 'out');
+
+  const nutrientTotal = p.nutrientBuffer + p.nutrientStore;
+  const nutrientOverflow = distribute(
+    engine.nutrients,
+    rootCells.length ? rootCells : surfaceCells,
+    nutrientTotal,
+  );
+  engine.recordFlux('nutrients', 'deathReturn', nutrientTotal - nutrientOverflow, 'internal');
+  if (nutrientOverflow > 0) engine.recordFlux('nutrients', 'clampOverflow', nutrientOverflow, 'out');
+
+  const waterOverflow = distribute(engine.moisture, surfaceCells.length ? surfaceCells : rootCells, p.waterBuffer);
+  engine.recordFlux('water', 'deathReturn', p.waterBuffer - waterOverflow, 'internal');
+  if (waterOverflow > 0) {
+    const runoff = engine.addSurfaceWater(gx, waterOverflow);
+    if (runoff > 0) engine.recordFlux('water', 'runoff', runoff, 'out');
+  }
+
+  for (const h of engine.hyphae) {
+    if (h.dockedPlantId === p.id) {
+      h.dockedPlantId = null;
+      engine.dockedHyphaCount--;
+    }
+  }
+  for (const b of engine.pollinators) {
+    if (b.targetPlantId === p.id) b.targetPlantId = null;
+  }
+  for (let i = engine.mushrooms.length - 1; i >= 0; i--) {
+    const m = engine.mushrooms[i];
+    if (m.attachedTreeId === p.id) {
+      const ci = engine.idx(gx, clamp(engine.surfaceY[gx], 0, engine.height - 1));
+      const overflow = engine.addToField(engine.organic, ci, MUSHROOM_CARBON);
+      if (overflow > 0) engine.recordFlux('carbon', 'clampOverflow', overflow, 'out');
+      engine.mushrooms.splice(i, 1);
+    }
+  }
+  for (const other of engine.plants) {
+    if (other.climbTreeId === p.id) other.climbTreeId = undefined;
+    if (other.motherId === p.id) {
+      other.motherId = undefined;
+      other.motherX = undefined;
+      other.motherY = undefined;
+    }
+  }
+  p.biomass = 0;
+  p.waterBuffer = 0;
+  p.nutrientBuffer = 0;
+  p.nutrientStore = 0;
+}
+
+export function advancePlant(engine: TerrariumEngine, p: Plant, dt: number, fastInit: boolean, shade = 0): void {
+  p.age += dt;
+  const gx = clamp(Math.floor(p.baseX), 0, engine.width - 1);
+  const sy = engine.surfaceY[gx];
+  if (Math.abs(p.baseY - sy) > 0.25 && Math.abs(sy - p.baseY) < 6) {
+    p.baseY += (sy - p.baseY) * Math.min(1, dt * 0.35) * 0.25;
+  }
+  const traits = SPECIES_TRAITS[p.species];
+  const isTree = TREE_SPECIES_SET.has(p.species);
+  const isAquatic = p.species === 'anubias' || p.species === 'lily';
+  const sun = 0.25 + (engine.params.sunlight / 100) * 0.95;
+  const growthSlider = 0.25 + (engine.params.growthRate / 100) * 1.45;
+  // Season warmth/fall factor, inlined from getSeason() to avoid an
+  // object allocation per plant per tick; values are identical.
+  const dayOfYear = Math.floor(engine.simTime * 1.8) % 365;
+  const seasonWarmth = dayOfYear < 91 ? 0.72 : dayOfYear < 182 ? 1.0 : dayOfYear < 273 ? 0.65 : 0.35;
+  const seasonFallFactor = dayOfYear < 182 ? 0 : dayOfYear < 273 ? (dayOfYear - 182) / 91 : 0.22;
+
+  // One pass over the roots collects moisture/nutrient means, uptake
+  // capacities (same per-accumulator summation order as the separate
+  // loops this replaces) and each root's cell index for the uptake
+  // passes below, instead of recomputing clamped indices four times.
+  const W = engine.width;
+  const H = engine.height;
+  const moisture = engine.moisture;
+  const nutrients = engine.nutrients;
+  const myceliumField = engine.myceliumField;
+  void myceliumField;
+  // Mycorrhizal conductance is earned: it scales with mycelium activity
+  // and this plant's recent fungal trade support, so switching fungi
+  // off (or starving them) removes the benefit instead of leaving a
+  // permanent free bonus on flagged roots.
+  const mycoAct = engine.params.myceliumActivity / 100;
+  const mycoSupport = mycoAct * (0.25 + 0.75 * clamp(p.fungalSupport || 0, 0, 1));
+  const mycoWilting = 0.12 - 0.03 * mycoSupport;
+  const mycoWaterCoeff = 0.0024 + 0.0011 * mycoSupport;
+  const mycoNutrientCoeff = 0.00125 + 0.00065 * mycoSupport;
+  if (p.roots.length > engine.rootCellScratch.length) {
+    engine.rootCellScratch = new Int32Array(p.roots.length * 2);
+  }
+  const rootCells = engine.rootCellScratch;
+  let mycoCount = 0;
+  let rootMoisture = 0;
+  let rootOxygen = 0;
+  let rootNutrients = 0;
+  let waterCapacity = 0;
+  let nutrientCapacity = 0;
+  for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+    const r = p.roots[ri2];
+    const rx = Math.floor(r.x);
+    const ry = Math.floor(r.y);
+    const ri = (ry < 0 ? 0 : ry > H - 1 ? H - 1 : ry) * W + (rx < 0 ? 0 : rx > W - 1 ? W - 1 : rx);
+    rootCells[ri2] = ri;
+    rootMoisture += moisture[ri];
+    rootOxygen += engine.oxygenField[ri];
+    rootNutrients += nutrients[ri];
+    if (r.mycorrhizal) mycoCount++;
+    if (!fastInit) {
+      // Root conductance acts on water above the wilting point
+      // (~0.12 moisture is held too tightly for roots to extract), and
+      // is low enough that a drying root zone genuinely cannot meet
+      // transpiration demand. Mycorrhizal roots conduct better and
+      // reach slightly drier soil, but still deplete what they take.
+      waterCapacity +=
+        Math.max(0, moisture[ri] - (r.mycorrhizal ? mycoWilting : 0.12)) *
+        (r.mycorrhizal ? mycoWaterCoeff : 0.0024) * dt * 10;
+      nutrientCapacity +=
+        nutrients[ri] * (r.mycorrhizal ? mycoNutrientCoeff : 0.00125) * dt * 10;
+    }
+  }
+  p.mycorrhizalLinks = mycoCount;
+  const rootCount = Math.max(1, p.roots.length);
+  rootMoisture /= rootCount;
+  rootOxygen /= rootCount;
+  rootNutrients /= rootCount;
+  if (isAquatic || p.species === 'reed') {
+    rootMoisture = Math.max(rootMoisture, clamp(engine.surfaceWater[gx] / 3, 0, 1));
+  }
+
+  let growthFactor = 1.25;
+  if (!fastInit) {
+    // ---- Conserving uptake, transpiration and nutrient incorporation ----
+    let leafArea = 0;
+    for (const n of p.nodes) {
+      if (n.hasLeaf) leafArea += n.leafGrowth * n.leafSize;
+    }
+    leafArea = leafArea / 50 + p.maturity * 0.35;
+    const tempFactor = 0.55 + (engine.params.temperature / 100) * 0.9;
+    // Transpiration demand scales with canopy (leaf area) and species
+    // water need, driven by sun/temperature/season. Calibrated so a
+    // mature forest transpires on the order of the default rainfall
+    // input (~1.5 budget units/s across a preset) instead of a tenth
+    // of it — that is what lets zero rain dry the root zone.
+    const transpRate =
+      (isTree ? 0.058 : p.species === 'shrub' || p.species === 'bush' || p.species === 'vine' ? 0.031 : 0.016) *
+      (0.3 + p.maturity * 0.9) *
+      (0.55 + Math.min(leafArea, 1.2) * 0.45) *
+      traits.waterNeed * 1.6 *
+      sun * tempFactor * (0.45 + seasonWarmth * 0.65) *
+      (0.45 + p.health * 0.55) *
+      (isAquatic ? 0.35 : 1);
+    const waterTarget = 0.55 + traits.waterNeed * 0.55;
+    const waterDemand = transpRate * dt + Math.max(0, waterTarget - p.waterBuffer) * 0.1 * dt;
+    // Nutrient demand scales with size/canopy: a mature tree needs a
+    // larger buffer and incorporates faster than a seedling, so soil
+    // nutrients genuinely constrain growth and fungal delivery (which
+    // bypasses root conductance) has measurable value.
+    const nutrientTarget = clamp(
+      0.62 + Math.sqrt(Math.max(0, p.biomass)) * 0.13 + leafArea * 0.16,
+      0.62,
+      1.55,
+    );
+    p.nutrientTarget = nutrientTarget;
+    const incorporationRate = p.biomass * 0.0002 + leafArea * 0.001;
+    const nutrientDemand =
+      incorporationRate * dt + Math.max(0, nutrientTarget - p.nutrientBuffer) * 0.08 * dt;
+
+    // Extract from root cells in proportion to each root's capacity
+    // (computed in the root pass above). Mycorrhizal roots extract
+    // faster and from lower concentrations, but every unit taken still
+    // leaves the soil cell. Per-root caps are recomputed here from the
+    // live cell values, exactly as before, so roots sharing a cell see
+    // each other's extraction.
+    let waterUptake = 0;
+    let nutrientUptake = 0;
+    if (waterCapacity > 0 && waterDemand > 0) {
+      const total = Math.min(waterDemand, waterCapacity);
+      for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+        const r = p.roots[ri2];
+        const ci = rootCells[ri2];
+        const waterCap =
+          Math.max(0, moisture[ci] - (r.mycorrhizal ? mycoWilting : 0.12)) *
+          (r.mycorrhizal ? mycoWaterCoeff : 0.0024) * dt * 10;
+        const take = Math.min(
+          Math.max(0, moisture[ci] - 0.08) * 0.5,
+          (total * waterCap) / waterCapacity,
+        );
+        moisture[ci] -= take;
+        waterUptake += take;
+      }
+    }
+    if ((isAquatic || p.species === 'reed') && waterUptake < waterDemand) {
+      const take = Math.min(engine.surfaceWater[gx], waterDemand - waterUptake);
+      engine.surfaceWater[gx] -= take;
+      waterUptake += take;
+    }
+    if (nutrientCapacity > 0 && nutrientDemand > 0) {
+      const total = Math.min(nutrientDemand, nutrientCapacity);
+      for (let ri2 = 0; ri2 < p.roots.length; ri2++) {
+        const r = p.roots[ri2];
+        const ci = rootCells[ri2];
+        const nutrientCap =
+          nutrients[ci] * (r.mycorrhizal ? mycoNutrientCoeff : 0.00125) * dt * 10;
+        const take = Math.min(nutrients[ci] * 0.5, (total * nutrientCap) / nutrientCapacity);
+        nutrients[ci] -= take;
+        nutrientUptake += take;
+      }
+    }
+    if (waterUptake > 0) engine.recordFluxKey('water.rootUptake', 'water', waterUptake, 'internal');
+    if (nutrientUptake > 0) engine.recordFluxKey('nutrients.rootUptake', 'nutrients', nutrientUptake, 'internal');
+
+    const transpired = Math.min(p.waterBuffer + waterUptake, transpRate * dt);
+    p.waterBuffer = clamp(p.waterBuffer + waterUptake - transpired, 0, 1.6);
+    if (transpired > 0) engine.recordFluxKey('water.transpiration', 'water', transpired, 'out');
+    const incorporated = Math.min(p.nutrientBuffer + nutrientUptake, incorporationRate * dt);
+    p.nutrientBuffer = clamp(p.nutrientBuffer + nutrientUptake - incorporated, 0, 1.6);
+    p.nutrientStore += incorporated;
+    if (incorporated > 0) engine.recordFluxKey('nutrients.incorporation', 'nutrients', incorporated, 'internal');
+
+    // ---- Plant water status: drought and waterlogging ----
+    // Drought is driven primarily by root-zone moisture relative to the
+    // species' adapted moisture (waterNeed), with the stored-water
+    // buffer as a secondary term. Previously the buffer term alone
+    // exceeded the stress threshold, so a full buffer meant zero
+    // drought stress no matter how dry the soil became.
+    const bufferRatio = clamp(p.waterBuffer / Math.max(0.2, waterTarget), 0, 1.2);
+    const rootRatio = rootMoisture / Math.max(0.12, traits.waterNeed);
+    const waterAvail = clamp(0.72 * Math.sqrt(Math.max(0, rootRatio)) + 0.28 * bufferRatio, 0, 1.2);
+    const droughtStress = clamp((0.95 - waterAvail) / 0.55, 0, 1);
+    // Waterlogging: sustained saturation above the species' tolerance,
+    // amplified by low root-zone oxygen (anoxia), plus base submergence
+    // for species not adapted to standing water.
+    const saturationStress = clamp((rootMoisture - traits.wetTolerance) / 0.22, 0, 1);
+    const anoxia = clamp((0.4 - rootOxygen) / 0.4, 0, 1);
+    const submergence =
+      isAquatic || p.species === 'reed'
+        ? 0
+        : clamp((engine.surfaceWater[gx] - 1.0) / 2.6, 0, 1) * (1.05 - traits.wetTolerance);
+    const waterloggingStress = clamp(
+      Math.max(saturationStress * (0.45 + 0.55 * anoxia), submergence),
+      0,
+      1,
+    );
+    const waterStress = Math.max(droughtStress, waterloggingStress);
+
+    // ---- Photosynthesis and respiration (carbon/biomass budget) ----
+    const lightAvailable = clamp((engine.params.sunlight / 100) * (1 - shade), 0, 1);
+    const waterFactor = (0.25 + 0.75 * clamp(bufferRatio, 0, 1)) * (1 - 0.8 * waterStress);
+    const nutrientFactor = clamp(p.nutrientBuffer / nutrientTarget, 0, 1);
+    const individual = p.scale / plantScaleFor(p.species);
+    const biomassCap = traits.biomass * individual * individual * 1.5;
+    const grossRate =
+      leafArea * 0.009 * (0.15 + lightAvailable) * (0.25 + waterFactor * 0.75) *
+      (0.35 + nutrientFactor * 0.65) * growthSlider * (0.5 + seasonWarmth * 0.6) *
+      clamp(1 - p.biomass / Math.max(0.1, biomassCap), 0.04, 1) * (0.35 + p.health * 0.65);
+    const respirationRate = p.biomass * 0.00022 * tempFactor;
+    const gross = grossRate * dt;
+    const respiredWanted = respirationRate * dt;
+    const newBiomass = Math.max(0, p.biomass + gross - respiredWanted);
+    const respired = gross + p.biomass - newBiomass;
+    p.biomass = newBiomass;
+    if (gross > 0) {
+      engine.recordFluxKey('carbon.photosynthesis', 'carbon', gross, 'in');
+      engine.recordFluxKey('biomass.photosynthesis', 'biomass', gross, 'in');
+    }
+    if (respired > 0) {
+      engine.recordFluxKey('carbon.plantRespiration', 'carbon', respired, 'out');
+      engine.recordFluxKey('biomass.plantRespiration', 'biomass', respired, 'out');
+    }
+    p.energy = clamp(0.2 + p.health * 0.55 + waterFactor * 0.25, 0, 1.2);
+
+    // ---- Stress, health and senescence ----
+    const nutrientAvail = clamp(0.6 * (p.nutrientBuffer / nutrientTarget) + 0.4 * (rootNutrients / 0.4), 0, 1.2);
+    p.stressWater = droughtStress;
+    p.stressWaterlogging = waterloggingStress;
+    p.stressNutrient = clamp((0.42 - nutrientAvail) / 0.42, 0, 1);
+    p.stressLight = clamp((traits.lightNeed - lightAvailable) / Math.max(0.1, traits.lightNeed), 0, 1);
+    const ageFrac = p.age / Math.max(1, p.lifespan);
+    p.stressAge = clamp((ageFrac - 0.72) / 0.38, 0, 1);
+    p.stress = clamp(
+      0.42 * waterStress + 0.3 * p.stressNutrient + 0.14 * p.stressLight + 0.4 * p.stressAge +
+        0.3 * Math.max(waterStress, p.stressNutrient, p.stressAge),
+      0,
+      1,
+    );
+    p.stressExposure.drought += p.stressWater * dt;
+    p.stressExposure.waterlogging += p.stressWaterlogging * dt;
+    p.stressExposure.starvation += p.stressNutrient * dt;
+    p.stressExposure.senescence += p.stressAge * dt;
+    if (p.stress > 0.34) {
+      p.health -= (p.stress - 0.34) * 0.016 * dt * (p.maturity < 0.15 ? 1.5 : 1);
+    } else if (p.stress < 0.2) {
+      p.health += (1 - p.health) * 0.012 * dt * 10 * 0.1;
+    }
+    p.health = clamp(p.health, 0, 1);
+
+    growthFactor = clamp(
+      (0.3 + p.waterBuffer * 0.55) * (0.3 + p.nutrientBuffer * 0.55) * sun * growthSlider *
+        (1 + 0.42 * clamp(p.fungalSupport || 0, 0, 1) * mycoAct) *
+        (0.2 + p.health * 0.8) * (1 - shade * 0.45) *
+        (1 - 0.7 * waterStress),
+      0.04,
+      2.8,
+    );
+  }
+
+  for (const n of p.nodes) {
+    n.age += dt;
+    // Mature trees keep expanding their canopy slowly after reaching the
+    // node cap: branch segments and leaves continue to enlarge.
+    if (!fastInit && isTree && p.nodes.length >= p.maxNodes && p.health > 0.45 && (n.kind === 'branch' || n.kind === 'twig')) {
+      n.targetLength = Math.min(9.5 * p.scale, n.targetLength + dt * 0.006 * growthFactor);
+      if (n.hasLeaf) n.leafSize = Math.min(6.2 * p.scale, n.leafSize + dt * 0.004 * growthFactor);
+    }
+    if (n.length < n.targetLength) {
+      n.length = Math.min(n.targetLength, n.length + dt * growthFactor * (isTree ? 0.72 : 1.1));
+    }
+    if (n.hasLeaf && n.leafGrowth < 1) {
+      n.leafGrowth = Math.min(1, n.leafGrowth + dt * growthFactor * 0.3);
+    }
+    if (n.hasFlower && n.flowerGrowth < 1) {
+      n.flowerGrowth = Math.min(1, n.flowerGrowth + dt * growthFactor * 0.22);
+    }
+    if (isTree && n.kind === 'stem') {
+      // Secondary thickening continues for the tree's whole life, slowly.
+      n.thickness = Math.min(9.4 * p.scale, n.thickness + dt * 0.015 * growthFactor * (1 - n.depthFactor * 0.65));
+    }
+    n.senescence = fastInit ? 0 : clamp(p.stressAge * 0.8 + (1 - p.health) * 0.35, 0, 1);
+  }
+
+  for (const n of p.nodes) {
+    if (n.parentId === null) {
+      n.x = p.baseX;
+      n.y = p.baseY;
+    } else {
+      // Node ids are issued sequentially from 1 and nodes are never
+      // removed, so the parent normally sits at parentId - 1; fall back
+      // to a search if a restored snapshot ever breaks that layout.
+      let parent = p.nodes[n.parentId - 1];
+      if (!parent || parent.id !== n.parentId) {
+        parent = p.nodes.find((candidate) => candidate.id === n.parentId) as PlantNode;
+      }
+      if (parent) {
+        n.x = parent.x + Math.cos(parent.angle) * parent.length;
+        n.y = parent.y + Math.sin(parent.angle) * parent.length;
+      }
+    }
+  }
+
+  p.maturity = clamp(p.nodes.length / p.maxNodes, 0, 1);
+  p.stage = computeGrowthStage(p.species, p.maturity, p.age);
+  if (!fastInit && p.age > p.lifespan * 0.82 && p.maturity > 0.45) p.stage = 'Senescent';
+
+  // Trees add nodes more slowly than herbs but for far longer, reaching a
+  // much larger final canopy.
+  const growProb = fastInit ? 0.68 : 0.18 * growthFactor * (isTree ? 0.52 : 1);
+  if (p.nodes.length < p.maxNodes && engine.rng.plants.next() < growProb * (fastInit ? 1 : dt * 4.5)) {
+    spawnShootSegment(engine, p);
+  }
+
+  const maxRoots = isTree ? 78 : 18;
+  if (p.roots.length < maxRoots && engine.rng.plants.next() < (fastInit ? 0.5 : 0.11 * growthFactor * (isTree ? 0.72 : 1) * dt * 4)) {
+    spawnRootSegment(engine, p);
+  }
+
+  // Clonal / nodal propagation via horizontal runners, rhizomes, and suckers!
+  if (!fastInit && CLONAL_SPECIES_SET.has(p.species) && p.maturity >= 0.62 && p.health > 0.35 && engine.plants.length < MAX_PLANTS) {
+    p.cloneTimer -= dt * growthFactor;
+    if (p.cloneTimer <= 0) {
+      p.cloneTimer = p.species === 'aspen' ? 24 + engine.rng.plants.next() * 20 : 18 + engine.rng.plants.next() * 18;
+      const spread = p.species === 'aspen' ? 14 + engine.rng.plants.next() * 16 : p.species === 'agave' ? 5 + engine.rng.plants.next() * 7 : 6 + engine.rng.plants.next() * 10;
+      const dir = engine.rng.plants.next() < 0.5 ? -1 : 1;
+      const cx = clamp(Math.floor(p.baseX + dir * spread), 5, engine.width - 6);
+      let crowded = false;
+      const minCloneDist = p.species === 'aspen' ? 13 : 4.2;
+      for (const o of engine.plants) {
+        if (o.species === p.species && Math.abs(o.baseX - cx) < minCloneDist) {
+          crowded = true;
+          break;
+        }
+      }
+      const needWater = p.species === 'anubias' || p.species === 'lily';
+      if (!crowded && (!needWater || engine.surfaceWater[cx] > 1.2)) {
+        const pup = spawnPlant(engine, 
+          cx,
+          p.species,
+          0.08,
+          clamp((p.scale / plantScaleFor(p.species)) * (0.72 + engine.rng.plants.next() * 0.25), 0.65, 1.15),
+          'clone',
+        );
+        if (pup) {
+          pup.colonyId = p.colonyId;
+          pup.motherId = p.id;
+          pup.motherX = p.baseX;
+          pup.motherY = p.baseY + (p.species === 'aspen' ? 6 : 2.5);
+          // The pup's initial stocks are transferred from the parent;
+          // any shortfall is an accounted external (seed reserve) input.
+          const biomassFromParent = Math.min(pup.biomass, p.biomass * 0.3);
+          p.biomass -= biomassFromParent;
+          engine.recordFlux('biomass', 'clonalTransfer', biomassFromParent, 'internal');
+          engine.recordFlux('carbon', 'clonalTransfer', biomassFromParent, 'internal');
+          if (pup.biomass > biomassFromParent) {
+            engine.recordFlux('carbon', 'plantingInput', pup.biomass - biomassFromParent, 'in');
+            engine.recordFlux('biomass', 'plantingInput', pup.biomass - biomassFromParent, 'in');
+          }
+          const nutrientNeed = pup.nutrientBuffer + pup.nutrientStore;
+          const nutrientFromParent = Math.min(nutrientNeed, p.nutrientStore * 0.3 + p.nutrientBuffer * 0.3);
+          const fromStore = Math.min(p.nutrientStore, nutrientFromParent);
+          p.nutrientStore -= fromStore;
+          p.nutrientBuffer -= nutrientFromParent - fromStore;
+          engine.recordFlux('nutrients', 'clonalTransfer', nutrientFromParent, 'internal');
+          if (nutrientNeed > nutrientFromParent) {
+            engine.recordFlux('nutrients', 'plantingInput', nutrientNeed - nutrientFromParent, 'in');
+          }
+          const waterFromParent = Math.min(pup.waterBuffer, p.waterBuffer * 0.3);
+          p.waterBuffer -= waterFromParent;
+          engine.recordFlux('water', 'clonalTransfer', waterFromParent, 'internal');
+          if (pup.waterBuffer > waterFromParent) {
+            engine.recordFlux('water', 'plantingInput', pup.waterBuffer - waterFromParent, 'in');
+          }
+        }
+      }
+    }
+  }
+
+  // Seasonal & slider-driven litter shedding: litter carbon/nutrients are
+  // deducted from the plant, not created by the particle.
+  if (!fastInit && p.maturity > 0.4 && engine.params.litterShedding > 5 && !isAquatic) {
+    const fallFactor = seasonFallFactor;
+    const shedRate = (engine.params.litterShedding / 100) * (1 + fallFactor * 2.2);
+    p.litterTimer -= dt * shedRate;
+    if (p.litterTimer <= 0) {
+      p.litterTimer = 8 + engine.rng.plants.next() * 12;
+      const leafNode = p.nodes[Math.floor(engine.rng.plants.next() * p.nodes.length)];
+      const litterCarbon = isTree ? 0.32 : p.species === 'shrub' || p.species === 'bush' || p.species === 'vine' ? 0.3 : 0.14;
+      const reserve = traits.biomass * 0.06;
+      if (leafNode && engine.splashes.length < MAX_SPLASH && p.biomass - litterCarbon > reserve) {
+        const litterNutrientsWanted = litterCarbon * 0.035;
+        const fromStore = Math.min(p.nutrientStore, litterNutrientsWanted);
+        const fromBuffer = Math.min(p.nutrientBuffer, litterNutrientsWanted - fromStore);
+        const litterNutrients = fromStore + fromBuffer;
+        p.biomass -= litterCarbon;
+        p.nutrientStore -= fromStore;
+        p.nutrientBuffer -= fromBuffer;
+        engine.recordFlux('biomass', 'litterfall', litterCarbon, 'out');
+        engine.recordFlux('carbon', 'litterfall', litterCarbon, 'internal');
+        engine.recordFlux('nutrients', 'litterfall', litterNutrients, 'internal');
+        engine.splashes.push({
+          x: leafNode.x,
+          y: leafNode.y,
+          vx: engine.getWindAt(leafNode.y) * 0.55 + (engine.rng.plants.next() - 0.5) * 3,
+          vy: 1.5,
+          life: 0,
+          maxLife: 14,
+          size: 1.05 * SCALE.particle,
+          kind: leafNode.hasFlower ? 'petal' : 'litter',
+          color: leafNode.hasFlower ? `hsl(${leafNode.flowerHue}, 68%, 74%)` : fallFactor > 0.35 ? '#b37a3b' : '#7b5f38',
+          material: Material.Litter,
+          organic: litterCarbon,
+          mineral: litterNutrients,
+          water: 0,
+        });
+      }
+    }
+  }
+}
+
+export function spawnShootSegment(engine: TerrariumEngine, p: Plant): void {
+  const tips = p.nodes.filter((n) => n.isTip && n.length >= n.targetLength * 0.62);
+  const photo = 0.08 + (engine.params.phototropism / 100) * 0.42;
+  const branchBias = engine.params.branchingBias / 100;
+
+  // 1. OAK: Wide decurrent crown, gnarled horizontal sweeping limbs
+  if (p.species === 'oak') {
+    if (tips.length === 0) return;
+    const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
+    const endX = tip.x + Math.cos(tip.angle) * tip.length;
+    const endY = tip.y + Math.sin(tip.angle) * tip.length;
+    if (endY < 16 || tip.depth >= 9) {
+      tip.isTip = false;
+      return;
+    }
+    const depth = tip.depth + 1;
+    const fork = depth >= 2 && (engine.rng.plants.next() < 0.65 + branchBias * 0.3 || tip.isLeader);
+    if (fork) {
+      const s = engine.rng.plants.next() < 0.5 ? 1 : -1;
+      const spread = 0.58 + engine.rng.plants.next() * 0.42;
+      const a1 = lerp(tip.angle - s * spread * 0.72, -Math.PI * 0.5, photo * 0.6);
+      const a2 = lerp(tip.angle + s * spread * 1.02, -Math.PI * 0.5, photo * 0.35);
+      pushTreeNode(engine, p, tip, endX, endY, depth, a1, 5.4 * p.scale * 0.88, Math.max(0.6, tip.thickness * 0.76), depth <= 4 ? 'branch' : 'twig', depth >= 3, s, 4.2 * p.scale, tip.isLeader);
+      if (p.nodes.length < p.maxNodes) {
+        pushTreeNode(engine, p, tip, endX, endY, depth, a2, 4.8 * p.scale * 0.82, Math.max(0.5, tip.thickness * 0.66), depth <= 4 ? 'branch' : 'twig', depth >= 3, -s, 4.0 * p.scale, false);
+      }
+    } else {
+      pushTreeNode(engine, p, tip, endX, endY, depth, lerp(tip.angle + (engine.rng.plants.next() - 0.5) * 0.3, -Math.PI * 0.5, photo * 0.8), 5.6 * p.scale, Math.max(1.2, tip.thickness * 0.85), 'stem', false, 0, 3.0, true);
+    }
+    tip.isTip = false;
+    return;
+  }
+
+  // 2. BIRCH & ASPEN: Tall slender pale-barked trunk (Aspen grows in clonal groves!)
+  if (p.species === 'birch' || p.species === 'aspen') {
+    if (tips.length === 0) return;
+    const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
+    const endX = tip.x + Math.cos(tip.angle) * tip.length;
+    const endY = tip.y + Math.sin(tip.angle) * tip.length;
+    if (endY < 14 || tip.depth >= 9) {
+      tip.isTip = false;
+      return;
+    }
+    const depth = tip.depth + 1;
+    if (depth >= 2 && engine.rng.plants.next() < 0.55 + branchBias * 0.35) {
+      const s = engine.rng.plants.next() < 0.5 ? 1 : -1;
+      const a1 = lerp(tip.angle - s * 0.22, -Math.PI * 0.5, photo * 0.9);
+      const a2 = lerp(tip.angle + s * (0.48 + engine.rng.plants.next() * 0.25), -Math.PI * 0.5, photo * 0.55);
+      pushTreeNode(engine, p, tip, endX, endY, depth, a1, 5.8 * p.scale, Math.max(0.5, tip.thickness * 0.82), depth <= 4 ? 'stem' : 'twig', depth >= 3, s, 3.0 * p.scale, tip.isLeader);
+      if (p.nodes.length < p.maxNodes) {
+        pushTreeNode(engine, p, tip, endX, endY, depth, a2, 4.4 * p.scale, Math.max(0.35, tip.thickness * 0.62), depth >= 4 ? 'weeping' : 'twig', depth >= 3, -s, 2.8 * p.scale, false);
+      }
+    } else {
+      pushTreeNode(engine, p, tip, endX, endY, depth, lerp(tip.angle + (engine.rng.plants.next() - 0.5) * 0.16, -Math.PI * 0.5, photo), 6.2 * p.scale, Math.max(0.85, tip.thickness * 0.88), 'stem', false, 0, 2.4, true);
+    }
+    tip.isTip = false;
+    return;
+  }
+
+  // 3. PINE: Excurrent straight central trunk with tiered horizontal whorled conifer branches!
+  if (p.species === 'pine') {
+    const leaders = p.nodes.filter((n) => n.isLeader && n.isTip && n.length >= n.targetLength * 0.58);
+    if (leaders.length === 0) {
+      // Leader finished: whorl branchlets keep forking so the pine keeps
+      // gaining canopy for a long time instead of stopping at ~26 nodes.
+      const branchTips = p.nodes.filter(
+        (n) => n.isTip && (n.kind === 'whorl' || n.kind === 'twig') && n.length >= n.targetLength * 0.55 && n.depth < 13,
+      );
+      if (branchTips.length === 0) return;
+      const tip = branchTips[Math.floor(engine.rng.plants.next() * branchTips.length)];
+      const tx = tip.x + Math.cos(tip.angle) * tip.length;
+      const ty = tip.y + Math.sin(tip.angle) * tip.length;
+      if (ty < 14) {
+        tip.isTip = false;
+        return;
+      }
+      const side = tip.angle < -Math.PI * 0.5 ? -1 : 1;
+      for (const spread of [0.18, 0.62]) {
+        if (p.nodes.length >= p.maxNodes) break;
+        pushTreeNode(engine, 
+          p, tip, tx, ty, tip.depth + 1,
+          tip.angle + side * spread * (spread < 0.3 ? -0.4 : 1),
+          4.6 * p.scale, Math.max(0.35, tip.thickness * 0.72),
+          'twig', true, side, 3.0 * p.scale, false,
+        );
+      }
+      tip.isTip = false;
+      return;
+    }
+    const leader = leaders[0];
+    const endX = leader.x + Math.cos(leader.angle) * leader.length;
+    const endY = leader.y + Math.sin(leader.angle) * leader.length;
+    if (endY < 14 || leader.depth >= 15) {
+      leader.isTip = false;
+      return;
+    }
+    const depth = leader.depth + 1;
+    // Extend central spire leader upward
+    pushTreeNode(engine, p, leader, endX, endY, depth, -Math.PI * 0.5 + (engine.rng.plants.next() - 0.5) * 0.06, 5.2 * p.scale, Math.max(0.6, leader.thickness * 0.88), 'stem', depth >= 10, 0, 2.5 * p.scale, true);
+    // Spawn symmetric horizontal whorl pair shortening toward apex!
+    if (depth >= 2 && p.nodes.length + 2 <= p.maxNodes) {
+      const taper = Math.max(0.26, 1 - (depth - 2) * 0.088);
+      const wLen = 11.5 * p.scale * taper;
+      for (const side of [-1, 1]) {
+        const wAng = -Math.PI * 0.5 + side * (1.28 + (1 - taper) * 0.15 + engine.rng.plants.next() * 0.12);
+        p.nodes.push({
+          id: p.nextNodeId++,
+          x: endX,
+          y: endY,
+          parentId: leader.id,
+          depth,
+          angle: wAng,
+          length: 0.8,
+          targetLength: wLen,
+          thickness: Math.max(0.45, 1.35 * taper * p.scale),
+          age: 0,
+          isTip: true,
+          isLeader: false,
+          kind: 'whorl',
+          hasLeaf: true,
+          leafSide: side,
+          leafSize: 3.2 * p.scale * (0.6 + taper * 0.5),
+          leafGrowth: 0.15,
+          leafAngle: wAng,
+          leafPhase: engine.rng.plants.next() * Math.PI * 2,
+          hasFlower: false,
+          flowerGrowth: 0,
+          flowerHue: 0,
+          flowerPetals: 0,
+          senescence: 0,
+          seedDropped: false,
+          depthFactor: depth / 12,
+        });
+      }
+    }
+    leader.isTip = false;
+    return;
+  }
+
+  // 4. WILLOW: Broad sweeping limbs sprouting long cascading pendulous trailing whips!
+  if (p.species === 'willow') {
+    if (tips.length === 0) return;
+    const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
+    const endX = tip.x + Math.cos(tip.angle) * tip.length;
+    const endY = tip.y + Math.sin(tip.angle) * tip.length;
+    if (endY < 20 || tip.depth >= 9) {
+      tip.isTip = false;
+      return;
+    }
+    const depth = tip.depth + 1;
+    if (depth >= 5 && tip.kind === 'branch' && engine.rng.plants.next() < 0.55) {
+      // Spawn drooping trailing weeping curtains!
+      for (let k = 0; k < 2 && p.nodes.length < p.maxNodes; k++) {
+        const sx = endX + (k - 0.5) * 1.4;
+        p.nodes.push({
+          id: p.nextNodeId++,
+          x: sx,
+          y: endY,
+          parentId: tip.id,
+          depth,
+          angle: Math.PI * 0.5 + (engine.rng.plants.next() - 0.5) * 0.18, // HANGS DOWNWARD!
+          length: 1.0,
+          targetLength: (11 + engine.rng.plants.next() * 10) * p.scale,
+          thickness: 0.42,
+          age: 0,
+          isTip: false,
+          isLeader: false,
+          kind: 'weeping',
+          hasLeaf: true,
+          leafSide: k % 2 === 0 ? 1 : -1,
+          leafSize: 2.2 * p.scale,
+          leafGrowth: 0.2,
+          leafAngle: Math.PI * 0.5,
+          leafPhase: engine.rng.plants.next() * Math.PI * 2,
+          hasFlower: false,
+          flowerGrowth: 0,
+          flowerHue: 0,
+          flowerPetals: 0,
+          senescence: 0,
+          seedDropped: false,
+          depthFactor: depth / 9,
+        });
+      }
+      tip.isTip = false;
+      return;
+    }
+    const s = engine.rng.plants.next() < 0.5 ? 1 : -1;
+    const a1 = lerp(tip.angle - s * 0.42, -Math.PI * 0.5, photo * 0.5);
+    const a2 = lerp(tip.angle + s * 0.65, -Math.PI * 0.5, photo * 0.3);
+    pushTreeNode(engine, p, tip, endX, endY, depth, a1, 5.2 * p.scale, Math.max(0.7, tip.thickness * 0.78), 'branch', depth >= 3, s, 3.4 * p.scale, tip.isLeader);
+    if (depth >= 2 && p.nodes.length < p.maxNodes) {
+      pushTreeNode(engine, p, tip, endX, endY, depth, a2, 5.0 * p.scale, Math.max(0.6, tip.thickness * 0.72), 'branch', depth >= 3, -s, 3.4 * p.scale, false);
+    }
+    tip.isTip = false;
+    return;
+  }
+
+  // 5. SHRUB & BERRY BUSH: Dense multi-stem woody rounded mound
+  if (p.species === 'shrub' || p.species === 'bush') {
+    const count = p.nodes.length;
+    const side = count % 2 === 0 ? -1 : 1;
+    const angle = -Math.PI * 0.5 + side * (0.2 + engine.rng.plants.next() * 0.95);
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX + (engine.rng.plants.next() - 0.5) * 4.5,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 0.8,
+      targetLength: (p.species === 'bush' ? 6.5 : 8.2) * p.scale * (0.65 + engine.rng.plants.next() * 0.55),
+      thickness: 0.65,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'branch',
+      hasLeaf: true,
+      leafSide: side,
+      leafSize: 3.1 * p.scale,
+      leafGrowth: 0.15,
+      leafAngle: angle,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: p.species === 'bush' && engine.rng.plants.next() < 0.35,
+      flowerGrowth: 0.1,
+      flowerHue: p.flowerHue,
+      flowerPetals: 5,
+      hasBerry: p.species === 'bush' && engine.rng.plants.next() < 0.42,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.6,
+    });
+    return;
+  }
+
+  // 6. VINE: Creeps along banks OR climbs upward along its host tree trunk!
+  if (p.species === 'vine') {
+    const last = p.nodes[p.nodes.length - 1];
+    const host = p.climbTreeId ? engine.plants.find((o) => o.id === p.climbTreeId) : undefined;
+    let vx = last.x + Math.cos(last.angle) * last.length;
+    let vy = last.y + Math.sin(last.angle) * last.length;
+    let angle: number;
+    if (host && vy > host.baseY - 28 * host.scale) {
+      angle = -Math.PI * 0.5 + Math.sin(p.nodes.length * 1.1) * 0.48;
+    } else {
+      const dir = p.id % 2 === 0 ? 1 : -1;
+      angle = dir < 0 ? Math.PI + (engine.rng.plants.next() - 0.5) * 0.45 : (engine.rng.plants.next() - 0.5) * 0.45;
+      vy = Math.min(vy, engine.surfaceY[clamp(Math.floor(vx), 0, engine.width - 1)] - 0.4);
+    }
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: vx,
+      y: vy,
+      parentId: last.id,
+      depth: p.nodes.length,
+      angle,
+      length: 0.6,
+      targetLength: (3.1 + engine.rng.plants.next() * 1.4) * p.scale,
+      thickness: 0.46,
+      age: 0,
+      isTip: true,
+      isLeader: false,
+      kind: 'vineSeg',
+      hasLeaf: true,
+      leafSide: p.nodes.length % 2 === 0 ? -1 : 1,
+      leafSize: 2.8 * p.scale,
+      leafGrowth: 0.15,
+      leafAngle: angle + (p.nodes.length % 2 === 0 ? -0.9 : 0.9),
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: false,
+      flowerGrowth: 0,
+      flowerHue: 0,
+      flowerPetals: 0,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 6.5. AGAVE: Architectural blue-sage rosette of serrated curved succulent blades + tall bloom stalk!
+  if (p.species === 'agave') {
+    const count = p.nodes.length;
+    if (count >= p.maxNodes - 2 && !p.nodes.some((n) => n.hasFlower)) {
+      // Monocarpic towering inflorescence panicle!
+      p.nodes.push({
+        id: p.nextNodeId++,
+        x: p.baseX,
+        y: p.baseY,
+        parentId: p.nodes[0].id,
+        depth: 2,
+        angle: -Math.PI * 0.5,
+        length: 1.5,
+        targetLength: 20 * p.scale,
+        thickness: 1.2,
+        age: 0,
+        isTip: false,
+        isLeader: false,
+        kind: 'flowerStem',
+        hasLeaf: false,
+        leafSide: 1,
+        leafSize: 2.0,
+        leafGrowth: 1,
+        leafAngle: -Math.PI * 0.5,
+        leafPhase: engine.rng.plants.next() * Math.PI * 2,
+        hasFlower: true,
+        flowerGrowth: 0.12,
+        flowerHue: 46,
+        flowerPetals: 7,
+        senescence: 0,
+        seedDropped: false,
+        depthFactor: 1,
+      });
+      return;
+    }
+    const side = count % 2 === 0 ? -1 : 1;
+    const tier = Math.floor(count / 2);
+    const angle = -Math.PI * 0.5 + side * (0.22 + Math.min(1.05, tier * 0.16));
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 0.8,
+      targetLength: (8.5 + (tier % 3) * 2.2) * p.scale,
+      thickness: 1.25,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'frond',
+      hasLeaf: true,
+      leafSide: side,
+      leafSize: 2.4 * p.scale,
+      leafGrowth: 0.25,
+      leafAngle: angle,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: false,
+      flowerGrowth: 0,
+      flowerHue: 0,
+      flowerPetals: 0,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 7. ANUBIAS: Glossy dark-emerald broad spade-leaf rosette growing submerged in ponds!
+  if (p.species === 'anubias') {
+    const side = p.nodes.length % 2 === 0 ? -1 : 1;
+    const angle = -Math.PI * 0.5 + side * (0.18 + engine.rng.plants.next() * 0.85);
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX + (engine.rng.plants.next() - 0.5) * 2.2,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 0.6,
+      targetLength: (3.2 + engine.rng.plants.next() * 3.2) * p.scale,
+      thickness: 0.55,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'anubiasLeaf',
+      hasLeaf: true,
+      leafSide: side,
+      leafSize: 4.8 * p.scale,
+      leafGrowth: 0.2,
+      leafAngle: angle,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: false,
+      flowerGrowth: 0,
+      flowerHue: 0,
+      flowerPetals: 0,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 8. WATER LILY: Petioles rising directly to pond water surface meniscus with floating pad + bloom!
+  if (p.species === 'lily') {
+    const side = p.nodes.length % 2 === 0 ? -1 : 1;
+    const sw = Math.max(4, engine.surfaceWater[clamp(Math.floor(p.baseX), 0, engine.width - 1)]);
+    const angle = -Math.PI * 0.5 + side * (0.08 + engine.rng.plants.next() * 0.34);
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 1.0,
+      targetLength: sw / Math.max(0.45, Math.abs(Math.sin(angle))),
+      thickness: 0.5,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'petiole',
+      hasLeaf: true,
+      leafSide: side,
+      leafSize: 5.5 * p.scale,
+      leafGrowth: 0.2,
+      leafAngle: 0,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: p.nodes.length % 3 === 1,
+      flowerGrowth: 0.1,
+      flowerHue: p.flowerHue,
+      flowerPetals: 9,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 9. REED: Tall gracefully arching shoreline sedges with seed plumes
+  if (p.species === 'reed') {
+    const side = p.nodes.length % 2 === 0 ? -1 : 1;
+    const angle = -Math.PI * 0.5 + side * (0.06 + engine.rng.plants.next() * 0.26);
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX + (engine.rng.plants.next() - 0.5) * 2.4,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 1.0,
+      targetLength: (14 + engine.rng.plants.next() * 11) * p.scale,
+      thickness: 0.45,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'stem',
+      hasLeaf: false,
+      leafSide: side,
+      leafSize: 1.0,
+      leafGrowth: 1,
+      leafAngle: angle,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: engine.rng.plants.next() < 0.5,
+      flowerGrowth: 0.1,
+      flowerHue: 38,
+      flowerPetals: 3,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 10. GRASS: Lush curved meadow blade tufts
+  if (p.species === 'grass') {
+    const side = p.nodes.length % 2 === 0 ? -1 : 1;
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX + (engine.rng.plants.next() - 0.5) * 4.5,
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle: -Math.PI * 0.5 + side * (0.08 + engine.rng.plants.next() * 0.42),
+      length: 0.5,
+      targetLength: (4.6 + engine.rng.plants.next() * 4.5) * p.scale,
+      thickness: 0.35,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'grassBlade',
+      hasLeaf: false,
+      leafSide: side,
+      leafSize: 1,
+      leafGrowth: 1,
+      leafAngle: 0,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: false,
+      flowerGrowth: 0,
+      flowerHue: 0,
+      flowerPetals: 0,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: 0.5,
+    });
+    return;
+  }
+
+  // 11. FERN: Arched circinate fronds
+  if (p.species === 'fern') {
+    const count = p.nodes.length;
+    const side = count % 2 === 0 ? -1 : 1;
+    const tier = Math.floor(count / 2);
+    const angle = -Math.PI * 0.5 + side * (0.28 + Math.min(0.9, tier * 0.15 + engine.rng.plants.next() * 0.14));
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: p.baseX + side * (engine.rng.plants.next() * 1.1),
+      y: p.baseY,
+      parentId: p.nodes[0].id,
+      depth: 1,
+      angle,
+      length: 0.8,
+      targetLength: (10 + engine.rng.plants.next() * 7 + tier * 0.9) * p.scale,
+      thickness: 0.72,
+      age: 0,
+      isTip: false,
+      isLeader: false,
+      kind: 'frond',
+      hasLeaf: true,
+      leafSide: side,
+      leafSize: 2.3 * p.scale,
+      leafGrowth: 0.08,
+      leafAngle: angle,
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: false,
+      flowerGrowth: 0,
+      flowerHue: 0,
+      flowerPetals: 0,
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: clamp(count / p.maxNodes, 0, 1),
+    });
+    return;
+  }
+
+  // 12. WILDFLOWER
+  if (p.species === 'wildflower') {
+    if (tips.length === 0) return;
+    const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
+    const endX = tip.x + Math.cos(tip.angle) * tip.length;
+    const endY = tip.y + Math.sin(tip.angle) * tip.length;
+    const depth = tip.depth + 1;
+    const willFlower = depth >= 3 || (depth === 2 && engine.rng.plants.next() < 0.45);
+    p.nodes.push({
+      id: p.nextNodeId++,
+      x: endX,
+      y: endY,
+      parentId: tip.id,
+      depth,
+      angle: lerp(tip.angle + (engine.rng.plants.next() - 0.5) * 0.52, -Math.PI * 0.5, 0.28),
+      length: 0.5,
+      targetLength: (3.8 + engine.rng.plants.next() * 2.2) * p.scale,
+      thickness: Math.max(0.35, 0.72 - depth * 0.09),
+      age: 0,
+      isTip: !willFlower && depth < 4,
+      isLeader: false,
+      kind: 'flowerStem',
+      hasLeaf: !willFlower || engine.rng.plants.next() < 0.6,
+      leafSide: depth % 2 === 0 ? -1 : 1,
+      leafSize: 2.6 * p.scale,
+      leafGrowth: 0.1,
+      leafAngle: tip.angle + (depth % 2 === 0 ? -0.9 : 0.9),
+      leafPhase: engine.rng.plants.next() * Math.PI * 2,
+      hasFlower: willFlower,
+      flowerGrowth: 0.05,
+      flowerHue: p.flowerHue + (engine.rng.plants.next() - 0.5) * 18,
+      flowerPetals: 5 + Math.floor(engine.rng.plants.next() * 4),
+      senescence: 0,
+      seedDropped: false,
+      depthFactor: depth / 4,
+    });
+    tip.isTip = false;
+    return;
+  }
+
+  // 13. MOSS cushion creeping across rock & soil
+  const spreadX = (engine.rng.plants.next() - 0.5) * 18 * p.scale;
+  const mx = clamp(p.baseX + spreadX, 2, engine.width - 3);
+  const my = engine.surfaceY[Math.floor(mx)];
+  if (Math.abs(my - p.baseY) > 10) return;
+  p.nodes.push({
+    id: p.nextNodeId++,
+    x: mx,
+    y: my,
+    parentId: p.nodes[0].id,
+    depth: 1,
+    angle: -Math.PI * 0.5 + (engine.rng.plants.next() - 0.5) * 0.55,
+    length: 0.4,
+    targetLength: (1.8 + engine.rng.plants.next() * 2.2) * p.scale,
+    thickness: 0.5,
+    age: 0,
+    isTip: false,
+    isLeader: false,
+    kind: 'mossStalk',
+    hasLeaf: true,
+    leafSide: 1,
+    leafSize: 1.1 * p.scale,
+    leafGrowth: 0.2,
+    leafAngle: -Math.PI * 0.5,
+    leafPhase: engine.rng.plants.next() * Math.PI * 2,
+    hasFlower: false,
+    flowerGrowth: 0,
+    flowerHue: 0,
+    flowerPetals: 0,
+    senescence: 0,
+    seedDropped: false,
+    depthFactor: 0.5,
+  });
+}
+
+export function pushTreeNode(engine: TerrariumEngine, 
+  p: Plant,
+  parent: PlantNode,
+  x: number,
+  y: number,
+  depth: number,
+  angle: number,
+  targetLength: number,
+  thickness: number,
+  kind: PlantNode['kind'],
+  hasLeaf: boolean,
+  leafSide: number,
+  leafSize: number,
+  isLeader: boolean,
+): void {
+  p.nodes.push({
+    id: p.nextNodeId++,
+    x,
+    y,
+    parentId: parent.id,
+    depth,
+    angle,
+    length: 0.6,
+    targetLength: Math.max(2.6, targetLength),
+    thickness,
+    age: 0,
+    isTip: depth < 12,
+    isLeader,
+    kind,
+    hasLeaf,
+    leafSide,
+    leafSize,
+    leafGrowth: 0.08,
+    leafAngle: angle + leafSide * 0.45,
+    leafPhase: engine.rng.plants.next() * Math.PI * 2,
+    hasFlower: false,
+    flowerGrowth: 0,
+    flowerHue: p.flowerHue,
+    flowerPetals: 5,
+    senescence: 0,
+    seedDropped: false,
+    depthFactor: depth / 9,
+  });
+}
+
+export function spawnRootSegment(engine: TerrariumEngine, p: Plant): void {
+  const tips = p.roots.filter((r) => r.isTip && r.depth < (TREE_SPECIES_SET.has(p.species) ? 19 : 7));
+  if (tips.length === 0) return;
+  const tip = tips[Math.floor(engine.rng.plants.next() * tips.length)];
+  let bestAngle = tip.angle + (engine.rng.plants.next() - 0.5) * 0.7;
+  let bestScore = -999;
+  const len = (TREE_SPECIES_SET.has(p.species) ? 4.5 : 2.5) * SCALE.root;
+
+  for (let c = 0; c < 4; c++) {
+    const cand = tip.angle + (engine.rng.plants.next() - 0.5) * 1.25;
+    const nx = clamp(tip.x + Math.cos(cand) * len, 2, engine.width - 3);
+    const ny = clamp(tip.y + Math.sin(cand) * len, engine.surfaceY[Math.floor(nx)] + 1, engine.height - 5);
+    const mat = engine.material[engine.idx(Math.floor(nx), Math.floor(ny))];
+    if (mat === Material.Bedrock || mat === Material.Air) continue;
+    const ci = engine.idx(Math.floor(nx), Math.floor(ny));
+    const score = engine.moisture[ci] * 1.2 + engine.nutrients[ci] + engine.myceliumField[ci] * 0.7 + Math.sin(cand) * 0.35;
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngle = cand;
+    }
+  }
+  if (bestScore < -500) {
+    tip.isTip = false;
+    return;
+  }
+
+  const nx = clamp(tip.x + Math.cos(bestAngle) * len, 2, engine.width - 3);
+  const ny = clamp(tip.y + Math.sin(bestAngle) * len, engine.surfaceY[Math.floor(nx)] + 0.9, engine.height - 5);
+  const nr: RootNode = {
+    id: p.nextRootId++,
+    x: nx,
+    y: ny,
+    parentId: tip.id,
+    depth: tip.depth + 1,
+    angle: bestAngle,
+    thickness: Math.max(0.26, tip.thickness * 0.87),
+    isTip: true,
+    age: 0,
+    mycorrhizal: engine.myceliumField[engine.idx(Math.floor(nx), Math.floor(ny))] > 0.22,
+  };
+  if (nr.mycorrhizal) p.mycorrhizalLinks++;
+  p.roots.push(nr);
+  tip.isTip = false;
+}

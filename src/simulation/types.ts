@@ -352,6 +352,54 @@ export interface HyphaPulse {
   kind: 'nutrient' | 'carbon';
 }
 
+/**
+ * One fungal genet (genetic individual / colony). The hyphal nodes carry
+ * the geometry; the genet carries the economy: structural biomass in its
+ * hyphae plus mobile reserve carbon and transported nutrient/water pools.
+ * All pools are included in the closed budget storage, so every trade,
+ * maintenance payment, growth cost and regression return must move mass
+ * between tracked pools or be recorded as an external flux.
+ */
+export interface FungalGenet {
+  id: number;
+  /** Subtle renderer hue distinguishing this genet's territory. */
+  hue: number;
+  /** 0..1: how effectively it captures decomposition carbon/nutrients. */
+  saprotrophy: number;
+  /** 0..1: source-sink transport efficiency (higher = cheaper delivery). */
+  tradeEfficiency: number;
+  /** Soil moisture (0..1) at which this genet forages/grows best. */
+  moistureOptimum: number;
+  /** 0..1: boundary competitiveness against rival genets. */
+  aggressiveness: number;
+  age: number;
+  /** Mobile carbon reserve available for maintenance/growth/fruiting. */
+  reserveCarbon: number;
+  /** Nutrients captured from soil/decomposition, awaiting delivery. */
+  nutrientPool: number;
+  /** Water absorbed from wet soil, awaiting delivery to dry roots. */
+  waterPool: number;
+  /** Structural carbon in living hyphae (maintained with node count). */
+  biomass: number;
+  /** 0..1 accumulated starvation when maintenance cannot be paid. */
+  starvation: number;
+  // Cumulative trade/economy totals for diagnostics.
+  carbonReceived: number;
+  carbonSubsidised: number;
+  nutrientsDelivered: number;
+  waterDelivered: number;
+  saprotrophicCarbon: number;
+  maintenancePaid: number;
+  hyphaeGrown: number;
+  hyphaeRegressed: number;
+  mushroomsFruited: number;
+  // Last economy-tick census (diagnostics; recomputed, not authoritative).
+  nodeCount: number;
+  tipCount: number;
+  dockedLinks: number;
+  linkedPlants: number;
+}
+
 export interface Mushroom {
   id: number;
   x: number;
@@ -447,12 +495,22 @@ export interface Plant {
   /** Current combined stress, 0 (none) .. 1 (lethal if sustained). */
   stress: number;
   stressWater: number;
+  /** Waterlogging/anoxia stress from sustained root-zone saturation. */
+  stressWaterlogging: number;
   stressNutrient: number;
   stressLight: number;
   stressAge: number;
   /** Cumulative stress exposure by cause, used to attribute death. */
-  stressExposure: { drought: number; starvation: number; senescence: number };
+  stressExposure: { drought: number; waterlogging: number; starvation: number; senescence: number };
   mycorrhizalLinks: number;
+  /** Current nutrient-buffer target, scaled by size/canopy demand. */
+  nutrientTarget: number;
+  /** 0..1 earned fungal support from recent trade/network vigour. */
+  fungalSupport: number;
+  fungalCarbonPaid: number;
+  fungalCarbonReceived: number;
+  fungalNutrientsReceived: number;
+  fungalWaterReceived: number;
   maturity: number;
   maxNodes: number;
   foliageHue: number;
@@ -726,7 +784,7 @@ export interface ProbeReading {
   burrow: number;
 }
 
-export type DeathCause = 'drought' | 'starvation' | 'senescence';
+export type DeathCause = 'drought' | 'waterlogging' | 'starvation' | 'senescence';
 
 /** Resources tracked by the closed-budget ledger. Biomass is the living
  * plant-carbon subset of the carbon budget, tracked as its own sub-ledger. */
@@ -768,6 +826,14 @@ export interface SimMetrics {
   hyphaCount: number;
   mycorrhizalLinks: number;
   mushroomCount: number;
+  /** Living fungal genets and their aggregate economy pools. */
+  genetCount: number;
+  fungalBiomass: number;
+  fungalReserve: number;
+  fungalNutrientPool: number;
+  fungalWaterPool: number;
+  /** Per-genet diagnostics, largest structural biomass first. */
+  genets: FungalGenet[];
   wormCount: number;
   wormSpeciesCounts: Record<WormSpecies, number>;
   cocoonCount: number;

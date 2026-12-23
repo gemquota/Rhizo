@@ -43,6 +43,8 @@ export interface WorldSnapshot {
     bioTimer: number;
     plantTimer: number;
     mycoTimer: number;
+    fungalEconomyTimer?: number;
+    fungalSampleOffset?: number;
     faunaTimer: number;
     seedRainTimer: number;
     windPhase: number;
